@@ -581,10 +581,12 @@ mod inbound_author_gate {
         rest_client: &relay::RestClient,
     ) -> bool {
         if is_dm {
-            return match respond_to {
-                RespondTo::Nobody => false,
-                _ => is_owner_or_sibling(author, owner_cache, rest_client).await,
-            };
+            // DMs are private 1:1 conversations — the only visible recipient is
+            // the sender, so ANY relay member may talk to the bot there,
+            // regardless of the channel-facing respond_to policy (channels keep
+            // owner/allowlist rules; DMs need no @mention either). Nobody still
+            // disables DMs entirely.
+            return !matches!(respond_to, RespondTo::Nobody);
         }
         match respond_to {
             RespondTo::Anyone => true,
@@ -8225,41 +8227,54 @@ mod author_gate_tests {
     }
 
     /// Both production boundaries must retain DM classification when composing
-    /// trusted workflow attribution with configured author policy. External
-    /// allowlist entries and `Anyone` stay denied in a DM; owner and sibling
-    /// principals remain allowed; `Nobody` remains absolute.
+    /// trusted workflow attribution with configured author policy. Since 0003
+    /// (`patches/0003-dm-gate.patch`) a DM is private 1:1, so its branch admits
+    /// any relay member — an uncached stranger, an external author the
+    /// allowlist does not list — whatever the channel-facing `respond_to` mode
+    /// says; the channel branch keeps enforcing that mode. `Nobody` remains
+    /// absolute.
     #[tokio::test]
     async fn production_listener_boundaries_enforce_dm_author_policy() {
         for listener in [ListenerBoundary::Normal, ListenerBoundary::Setup] {
-            let relay_keys = nostr::Keys::generate();
-            let relay_hex = relay_keys.public_key().to_hex();
-            let external = nostr::Keys::generate().public_key().to_hex();
-            let external_allowlist = HashSet::from([external.clone()]);
-            let denied_external = listener_boundary_scenario(ListenerBoundaryScenario {
-                listener,
-                relay_keys: &relay_keys,
-                workflow_owner: &external,
-                responses: std::collections::VecDeque::from([Ok(
-                    serde_json::json!({ "self": relay_hex }),
-                )]),
-                event_generation: 0,
-                channel_type: "dm",
-                respond_to: RespondTo::Allowlist,
-                allowlist: external_allowlist,
-                cache_owner: false,
-                cache_sibling: false,
-            })
-            .await;
-            assert!(
-                !denied_external.1,
-                "{} listener must deny an external allowlist entry in a DM",
-                listener.name()
-            );
+            // An uncached author with an empty allowlist: no rule but the DM
+            // one can admit it, so both listeners must really classify the
+            // event as a DM and open the gate there.
+            for mode in [
+                RespondTo::OwnerOnly,
+                RespondTo::Allowlist,
+                RespondTo::Anyone,
+            ] {
+                let relay_keys = nostr::Keys::generate();
+                let relay_hex = relay_keys.public_key().to_hex();
+                let stranger = nostr::Keys::generate().public_key().to_hex();
+                let allowed_stranger = listener_boundary_scenario(ListenerBoundaryScenario {
+                    listener,
+                    relay_keys: &relay_keys,
+                    workflow_owner: &stranger,
+                    responses: std::collections::VecDeque::from([Ok(
+                        serde_json::json!({ "self": relay_hex }),
+                    )]),
+                    event_generation: 0,
+                    channel_type: "dm",
+                    respond_to: mode.clone(),
+                    allowlist: HashSet::new(),
+                    cache_owner: false,
+                    cache_sibling: false,
+                })
+                .await;
+                assert!(
+                    allowed_stranger.1,
+                    "{} listener must admit a stranger in a DM under {mode}",
+                    listener.name()
+                );
+            }
 
+            // Outside a DM the very same author is still dropped: 0003 opened
+            // DMs only, and the channel branch keeps its allowlist rule.
             let relay_keys = nostr::Keys::generate();
             let relay_hex = relay_keys.public_key().to_hex();
             let stranger = nostr::Keys::generate().public_key().to_hex();
-            let denied_stranger = listener_boundary_scenario(ListenerBoundaryScenario {
+            let denied_channel = listener_boundary_scenario(ListenerBoundaryScenario {
                 listener,
                 relay_keys: &relay_keys,
                 workflow_owner: &stranger,
@@ -8267,16 +8282,16 @@ mod author_gate_tests {
                     serde_json::json!({ "self": relay_hex }),
                 )]),
                 event_generation: 0,
-                channel_type: "dm",
-                respond_to: RespondTo::Anyone,
+                channel_type: "stream",
+                respond_to: RespondTo::Allowlist,
                 allowlist: HashSet::new(),
                 cache_owner: false,
                 cache_sibling: false,
             })
             .await;
             assert!(
-                !denied_stranger.1,
-                "{} listener must deny a stranger in a DM under Anyone",
+                !denied_channel.1,
+                "{} listener must deny a stranger in a channel under Allowlist",
                 listener.name()
             );
 
@@ -9030,19 +9045,20 @@ mod author_gate_tests {
         }
     }
 
-    // ── DM hardening ──────────────────────────────────────────────────────
+    // ── DM policy ─────────────────────────────────────────────────────────
     //
     // In a DM, clients auto-p-tag every participant, and an agent can be
-    // asked to open a DM with a third party. The gate must therefore ignore
-    // the allowlist and `anyone` mode inside DMs: only owner + verified
-    // siblings fire turns.
+    // asked to open a DM with a third party. A DM is a private 1:1
+    // conversation, so since 0003 (`patches/0003-dm-gate.patch`) the gate
+    // ignores the allowlist *and* the owner/sibling check there: every
+    // `respond_to` mode except `Nobody` fires a turn for any relay member.
 
     #[tokio::test]
-    async fn test_dm_rejects_allowlisted_external_pubkey() {
+    async fn test_dm_admits_allowlisted_external_pubkey() {
         let cache = cache_with_sibling();
         let allowlist = HashSet::from([EXTERNAL.to_string()]);
         assert!(
-            !inbound_author_gate::test_author_allowed(
+            inbound_author_gate::test_author_allowed(
                 &RespondTo::Allowlist,
                 &allowlist,
                 EXTERNAL,
@@ -9051,25 +9067,31 @@ mod author_gate_tests {
                 &dummy_rest_client()
             )
             .await,
-            "an allowlisted external pubkey must NOT fire a turn inside a DM"
+            "0003: an allowlisted external pubkey fires a turn inside a DM — the allowlist is a channel rule"
         );
     }
 
     #[tokio::test]
-    async fn test_dm_rejects_stranger_under_anyone() {
+    async fn test_dm_admits_stranger_in_every_responding_mode() {
         let cache = cache_with_sibling();
-        assert!(
-            !inbound_author_gate::test_author_allowed(
-                &RespondTo::Anyone,
-                &HashSet::new(),
-                STRANGER,
-                true,
-                &cache,
-                &dummy_rest_client()
-            )
-            .await,
-            "respond_to=anyone must still drop non-owner authors inside a DM"
-        );
+        for mode in [
+            RespondTo::OwnerOnly,
+            RespondTo::Allowlist,
+            RespondTo::Anyone,
+        ] {
+            assert!(
+                inbound_author_gate::test_author_allowed(
+                    &mode,
+                    &HashSet::new(),
+                    STRANGER,
+                    true,
+                    &cache,
+                    &dummy_rest_client()
+                )
+                .await,
+                "0003: inside a DM, {mode} fires a turn for a non-owner author"
+            );
+        }
     }
 
     #[tokio::test]
@@ -9608,8 +9630,14 @@ mod author_gate_tests {
         server.abort();
     }
 
+    /// An unresolvable channel must still be classified as a DM (fail closed
+    /// on the *classification*), because that classification — not sibling
+    /// discovery — is what picks the policy at the author gate. Since 0003
+    /// (`patches/0003-dm-gate.patch`) the DM branch consults neither the
+    /// allowlist nor the owner/sibling cache: any relay member passes, and
+    /// `Nobody` is the only mode that still refuses the event.
     #[tokio::test]
-    async fn test_discovery_without_metadata_stays_fail_closed_at_author_gate() {
+    async fn test_discovery_without_metadata_classifies_as_open_dm_at_author_gate() {
         let id = Uuid::new_v4();
         let discovered = relay::merge_discovered_channels(vec![id], &serde_json::json!([]));
         let channel_info = resolver(discovered);
@@ -9617,10 +9645,27 @@ mod author_gate_tests {
         let allowlist = HashSet::from([EXTERNAL.to_string()]);
 
         let is_dm = is_dm_channel(id, &channel_info).await;
-        assert!(is_dm, "unknown startup metadata must fail closed as DM");
+        assert!(
+            is_dm,
+            "unknown startup metadata must fail closed as a DM, not as a channel"
+        );
+        for mode in [RespondTo::Allowlist, RespondTo::OwnerOnly] {
+            assert!(
+                inbound_author_gate::test_author_allowed(
+                    &mode,
+                    &allowlist,
+                    EXTERNAL,
+                    is_dm,
+                    &owner_cache,
+                    &dummy_rest_client(),
+                )
+                .await,
+                "metadata-less discovery counts as a DM, so {mode} admits an external author without any sibling lookup"
+            );
+        }
         assert!(
             !inbound_author_gate::test_author_allowed(
-                &RespondTo::Allowlist,
+                &RespondTo::Nobody,
                 &allowlist,
                 EXTERNAL,
                 is_dm,
@@ -9628,7 +9673,7 @@ mod author_gate_tests {
                 &dummy_rest_client(),
             )
             .await,
-            "an external author must not pass when startup discovery omitted metadata"
+            "Nobody must still refuse the event when startup discovery omitted metadata"
         );
     }
 
