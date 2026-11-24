@@ -315,6 +315,50 @@ impl RestClient {
         Ok(dm_member_counts_from_events(&events, &[channel_id]).remove(&channel_id))
     }
 
+    /// Member pubkeys of a single channel from its newest kind 39002 member
+    /// list. `Ok(None)` is definitive (no member list); `Err` means the lookup
+    /// failed.
+    ///
+    /// The DM member-count path uses the same filter; this variant keeps the
+    /// `p` tags themselves, which is what a 1:1 DM peer lookup needs.
+    pub async fn query_channel_members(
+        &self,
+        channel_id: Uuid,
+    ) -> Result<Option<Vec<String>>, RelayError> {
+        use nostr::{Alphabet, SingleLetterTag};
+
+        let events = self
+            .query(&[nostr::Filter::new()
+                .kind(Kind::Custom(
+                    buzz_core::kind::KIND_NIP29_GROUP_MEMBERS as u16,
+                ))
+                .custom_tags(
+                    SingleLetterTag::lowercase(Alphabet::D),
+                    [channel_id.to_string()],
+                )
+                .limit(1)])
+            .await?;
+        Ok(channel_members_from_events(&events, channel_id))
+    }
+
+    /// The counterpart of a 1:1 DM channel: the one member that is not
+    /// `self_pubkey_hex`.
+    ///
+    /// `Ok(None)` means "not a confirmed 1:1" — no member list yet, a group DM,
+    /// or a member set that does not contain us. Callers must treat `None` and
+    /// `Err` alike and fail closed (no identity), never fall back to guessing:
+    /// the DM peer is the harness's only trusted sender identity.
+    pub async fn query_dm_peer_pubkey(
+        &self,
+        channel_id: Uuid,
+        self_pubkey_hex: &str,
+    ) -> Result<Option<String>, RelayError> {
+        Ok(self
+            .query_channel_members(channel_id)
+            .await?
+            .and_then(|members| dm_peer_pubkey(&members, self_pubkey_hex)))
+    }
+
     /// Fetch the relay's stable signing identity from its NIP-11 document.
     ///
     /// Relay-authored workflow attribution is trusted only when the event signer
@@ -839,9 +883,73 @@ fn dm_member_counts_from_events(
         .collect()
 }
 
+/// Member pubkeys of one channel from the newest kind 39002 member-list event
+/// in `events`. Lowercase `p` tags are members; duplicates collapse in order.
+/// `None` means the response carried no member list for the channel.
+fn channel_members_from_events(events: &serde_json::Value, channel_id: Uuid) -> Option<Vec<String>> {
+    let arr = events.as_array()?;
+    let mut newest: Option<(i64, Vec<String>)> = None;
+    for ev in arr {
+        let created = ev.get("created_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        let Some(tags) = ev.get("tags").and_then(|t| t.as_array()) else {
+            continue;
+        };
+        let mut channel: Option<Uuid> = None;
+        let mut members: Vec<String> = Vec::new();
+        for tag in tags {
+            let Some(arr) = tag.as_array() else { continue };
+            match arr.first().and_then(|v| v.as_str()) {
+                Some("d") => {
+                    channel = arr
+                        .get(1)
+                        .and_then(|v| v.as_str())
+                        .and_then(|s| s.parse().ok());
+                }
+                Some("p") => {
+                    if let Some(pk) = arr.get(1).and_then(|v| v.as_str()) {
+                        let pk = pk.trim().to_ascii_lowercase();
+                        if !pk.is_empty() && !members.contains(&pk) {
+                            members.push(pk);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if channel != Some(channel_id) {
+            continue;
+        }
+        if newest
+            .as_ref()
+            .map(|(at, _)| created >= *at)
+            .unwrap_or(true)
+        {
+            newest = Some((created, members));
+        }
+    }
+    newest.map(|(_, members)| members)
+}
+
+/// The single member of `members` that is not `self_pubkey_hex`.
+///
+/// `None` unless the list is a confirmed 1:1 with us: exactly two members, one
+/// of them ourselves. Anything else (group DM, unknown member set, duplicated
+/// tags) is not a trusted DM peer and yields no identity.
+fn dm_peer_pubkey(members: &[String], self_pubkey_hex: &str) -> Option<String> {
+    if members.len() != 2 {
+        return None;
+    }
+    let self_hex = self_pubkey_hex.trim().to_ascii_lowercase();
+    let mut peers = members
+        .iter()
+        .filter(|member| member.as_str() != self_hex)
+        .map(String::as_str);
+    let peer = peers.next()?;
+    peers.next().is_none().then(|| peer.to_string())
+}
+
 impl HarnessRelay {
     /// Connect to relay and authenticate via NIP-42.
-    ///
     /// `auth_tag` is an optional NIP-OA owner attestation included in the AUTH
     /// event for relay membership delegation.
     pub async fn connect(
@@ -4518,6 +4626,75 @@ mod tests {
 
         let legacy_dm = vec![serde_json::json!(["d", "c"]), serde_json::json!(["hidden"])];
         assert_eq!(channel_type_from_tags(&legacy_dm), "dm");
+    }
+
+    /// Mutation: hand a group DM's members out as a peer → RED (identity leak).
+    #[test]
+    fn dm_peer_pubkey_requires_a_confirmed_one_to_one() {
+        let us = "aa".repeat(32);
+        let peer = "bb".repeat(32);
+        let other = "cc".repeat(32);
+
+        assert_eq!(
+            dm_peer_pubkey(&[us.clone(), peer.clone()], &us).as_deref(),
+            Some(peer.as_str())
+        );
+        // Order does not matter.
+        assert_eq!(
+            dm_peer_pubkey(&[peer.clone(), us.clone()], &us).as_deref(),
+            Some(peer.as_str())
+        );
+        // We are not a member → not our DM.
+        assert_eq!(dm_peer_pubkey(&[peer.clone(), other.clone()], &us), None);
+        // Group DM or incomplete list → no peer.
+        assert_eq!(dm_peer_pubkey(&[us.clone(), peer.clone(), other], &us), None);
+        assert_eq!(dm_peer_pubkey(&[us.clone()], &us), None);
+        assert_eq!(dm_peer_pubkey(&[], &us), None);
+    }
+
+    /// The newest member list for *that* channel wins; duplicate `p` tags
+    /// collapse and comparison against ourselves is case-insensitive.
+    #[test]
+    fn channel_members_from_events_picks_the_newest_matching_event() {
+        let channel = Uuid::new_v4();
+        let other_channel = Uuid::new_v4();
+        let us = "aa".repeat(32);
+        let peer = "bb".repeat(32);
+        let events = serde_json::json!([
+            {
+                "created_at": 10,
+                "tags": [
+                    ["d", channel.to_string()],
+                    ["p", us.to_uppercase()],
+                    ["p", peer.clone()],
+                ],
+            },
+            {
+                "created_at": 20,
+                "tags": [["d", channel.to_string()], ["p", peer.clone()], ["p", peer.clone()]],
+            },
+            {
+                "created_at": 30,
+                "tags": [["d", other_channel.to_string()], ["p", us.clone()]],
+            },
+        ]);
+
+        let members = channel_members_from_events(&events, channel).expect("member list");
+        assert_eq!(members, vec![peer.clone()]);
+        // Only one member left → not a confirmed 1:1 → no identity.
+        assert_eq!(dm_peer_pubkey(&members, &us), None);
+        assert_eq!(
+            channel_members_from_events(&events, other_channel)
+                .expect("other channel list")
+                .len(),
+            1
+        );
+        // No member list for the channel is definitive.
+        assert_eq!(channel_members_from_events(&events, Uuid::new_v4()), None);
+        assert_eq!(
+            channel_members_from_events(&serde_json::json!([]), channel),
+            None
+        );
     }
 
     async fn nip11_test_client(

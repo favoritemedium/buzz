@@ -1599,6 +1599,25 @@ fn format_prompt_actor(pubkey: &str, profile_lookup: Option<&PromptProfileLookup
     }
 }
 
+/// Render the `From:` / `Sender:` field value for a pubkey: the resolved
+/// profile label when one is available, always followed by both encodings so
+/// tool calls and replies can copy either form.
+///
+/// This is presentation only. It tells the model who it is talking to; it is
+/// never an authentication channel (anything in the prompt can be spoofed by
+/// the conversation, and the harness never trusts prompt text as an identity
+/// claim).
+fn format_pubkey_provenance(
+    hex: &str,
+    npub: &str,
+    profile_lookup: Option<&PromptProfileLookup>,
+) -> String {
+    match resolve_prompt_label(hex, profile_lookup) {
+        Some(label) => format!("{label} (npub: {npub}, hex: {hex})"),
+        None => format!("{npub} (hex: {hex})"),
+    }
+}
+
 /// Format the per-event `[Event]` block for a single [`BatchEvent`].
 ///
 /// Includes: event_id, channel (name + UUID), kind, sender (hex + npub),
@@ -1636,10 +1655,7 @@ pub(crate) fn format_event_block(
          From: {}\n\
          Time: {time}\n\
          Content: {}",
-        match resolve_prompt_label(&hex, profile_lookup) {
-            Some(label) => format!("{label} (npub: {npub}, hex: {hex})"),
-            None => format!("{npub} (hex: {hex})"),
-        },
+        format_pubkey_provenance(&hex, &npub, profile_lookup),
         be.event.content,
     );
 
@@ -1948,6 +1964,14 @@ fn append_project_home(s: &mut String, channel_info: Option<&PromptChannelInfo>,
 /// replies; in the channel branch a `Some` anchor means a human-facing
 /// top-level mention whose reply should open a new thread rooted at the
 /// triggering event.
+///
+/// `sender` is the already-rendered [`format_pubkey_provenance`] value for the
+/// triggering event's author, added as a `Sender:` field to every branch. The
+/// event block carries the same author (`From:`) for the last event only; a
+/// merged batch renders several events and the model otherwise has to re-read
+/// the block to answer "who is asking". Presentation only — the harness's
+/// authentication channel for sender identity is the MCP child environment
+/// (`BUZZ_SENDER_*`), never prompt text.
 fn format_context_hints(
     scope: &SessionScope,
     channel_info: Option<&PromptChannelInfo>,
@@ -1955,6 +1979,7 @@ fn format_context_hints(
     is_dm: bool,
     conversation_context_status: ConversationContextStatus,
     reply_anchor: Option<&str>,
+    sender: &str,
 ) -> String {
     let channel_id = scope.channel_id();
     let channel_display = match channel_info {
@@ -1997,6 +2022,7 @@ fn format_context_hints(
             "Scope: dm\n\
              Session scope: dm conversation\n\
              Channel: {channel_display}\n\
+             Sender: {sender}\n\
              {ctx_hint}"
         );
         // If this is a DM reply, include thread structural info as supplementary.
@@ -2033,7 +2059,8 @@ fn format_context_hints(
         let mut s = format!(
             "Scope: thread\n\
              Session scope: {session_scope}\n\
-             Channel: {channel_display}"
+             Channel: {channel_display}\n\
+             Sender: {sender}"
         );
         append_channel_description(&mut s, channel_info);
         append_project_home(&mut s, channel_info, channel_id);
@@ -2056,7 +2083,8 @@ fn format_context_hints(
         let mut s = format!(
             "Scope: channel\n\
              Session scope: channel\n\
-             Channel: {channel_display}"
+             Channel: {channel_display}\n\
+             Sender: {sender}"
         );
         append_channel_description(&mut s, channel_info);
         append_project_home(&mut s, channel_info, channel_id);
@@ -2388,6 +2416,12 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
     // `reply_anchor_is_trigger` reports the agent↔agent thread anchor to the
     // native-steer guard; keep them in sync.
     let sender_pubkey = last_event.event.pubkey.to_hex();
+    let sender_npub = last_event
+        .event
+        .pubkey
+        .to_bech32()
+        .unwrap_or_else(|_| sender_pubkey.clone());
+    let sender_field = format_pubkey_provenance(&sender_pubkey, &sender_npub, args.profile_lookup);
     let reply_anchor = if is_dm {
         thread_tags
             .root_event_id
@@ -2412,6 +2446,7 @@ pub fn format_prompt(batch: &FlushBatch, args: &FormatPromptArgs<'_>) -> Vec<Str
             args.conversation_context_had_session_events,
         ),
         reply_anchor.as_deref(),
+        &sender_field,
     ));
 
     // 3. Conversation context (thread or DM).
@@ -3089,6 +3124,7 @@ mod tests {
             .pubkey
             .to_bech32()
             .unwrap_or_else(|_| event.pubkey.to_hex());
+        let hex = event.pubkey.to_hex();
 
         let batch = FlushBatch {
             channel_id: ch,
@@ -3108,6 +3144,12 @@ mod tests {
         // Should contain the context section before the event.
         assert!(prompt.contains("<context>"));
         assert!(prompt.contains("Scope: channel"));
+        // The triggering author is named on its own `Sender:` field, in the
+        // same shape as the event block's `From:`.
+        assert!(
+            prompt.contains(&format!("Sender: {npub} (hex: {hex})")),
+            "context must carry the triggering sender; got: {prompt}"
+        );
         assert!(prompt.contains("<buzz-event type=\"@mention\">\n"));
         assert!(prompt.contains(&format!("Channel: {}", ch)));
         assert!(prompt.contains(&format!("From: {}", npub)));
@@ -4473,6 +4515,10 @@ mod tests {
     fn test_format_prompt_dm_scope() {
         let ch = Uuid::new_v4();
         let event = make_event("hey");
+        let npub = event
+            .pubkey
+            .to_bech32()
+            .unwrap_or_else(|_| event.pubkey.to_hex());
         let batch = FlushBatch {
             channel_id: ch,
             scope: conv(ch),
@@ -4501,6 +4547,15 @@ mod tests {
         )
         .join("\n\n");
         assert!(prompt.contains("Scope: dm"));
+        // The DM branch carries the sender too: in a DM the model cannot see a
+        // member list, so the counterpart's pubkey must reach it in the prompt.
+        assert!(
+            prompt.contains(&format!(
+                "Sender: {npub} (hex: {})",
+                batch.events[0].event.pubkey.to_hex()
+            )),
+            "DM context must carry the triggering sender; got: {prompt}"
+        );
     }
 
     #[test]

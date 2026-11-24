@@ -1636,6 +1636,14 @@ async fn create_session_and_apply_model(
         channel.channel_type,
         ctx.session_title.as_deref(),
     );
+    // Sender identity for this session's MCP child. Resolved once per session:
+    // a 1:1 DM's counterpart cannot change while the session lives (the repair
+    // of a changed membership is a new session on a fresh channel state), and
+    // channel/thread scopes are deliberately left without a pubkey.
+    let sender_identity =
+        resolve_session_sender_identity(ctx, channel.scope, channel.channel_type).await;
+    let (mcp_servers, sender_identity_entry) =
+        mcp_servers_with_sender_identity(&mcp_servers, sender_identity.as_ref());
 
     let resp = agent
         .acp
@@ -1651,6 +1659,15 @@ async fn create_session_and_apply_model(
             session_title.as_deref(),
         )
         .await?;
+
+    // Arm the permission gate for the identity entry this session owns, so a
+    // later session in the same agent process cannot borrow its BUZZ_SENDER_*
+    // (MCP entries are registered per process, not per session).
+    if let Some(entry) = sender_identity_entry.as_ref() {
+        agent
+            .acp
+            .register_session_sender_identity(&resp.session_id, &entry.prefix, &entry.tag);
+    }
 
     if is_goose && agent.goose_system_prompt_supported != Some(false) {
         if let Some(prompt) = combined_system_prompt.as_deref() {
@@ -1946,6 +1963,220 @@ fn mcp_servers_with_git_origin(
         }
     }
     servers
+}
+
+/// Which sender a session may hand to its MCP child.
+///
+/// Only [`Dm`](Self::Dm) is a fixed sender for the session's whole life:
+/// a 1:1 DM has exactly one counterpart and no third party can write into it.
+/// Channel and thread sessions change author every turn, so exposing their
+/// sender would hand the previous turn's identity to the next one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SenderScopeKind {
+    Dm,
+    Channel,
+    Thread,
+}
+
+impl SenderScopeKind {
+    /// Wire value of `BUZZ_SENDER_SCOPE`. Consumers must treat anything that is
+    /// not `dm` (including a missing variable) as unauthenticated.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Dm => "dm",
+            Self::Channel => "channel",
+            Self::Thread => "thread",
+        }
+    }
+}
+
+/// The sender identity exposed to one session's MCP child.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SessionSenderIdentity {
+    scope: SenderScopeKind,
+    /// DM counterpart (hex). `Some` only for a confirmed 1:1 DM.
+    peer_pubkey_hex: Option<String>,
+    /// Per-session tag for the identity MCP entry name (DM only).
+    entry_tag: Option<String>,
+}
+
+/// The identity entry a session owns, as the permission gate needs it: the
+/// tool-name prefix shared by identity entries, plus this session's tag.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SenderIdentityEntry {
+    pub(crate) prefix: String,
+    pub(crate) tag: String,
+}
+
+/// `BUZZ_SENDER_*` environment handed to the MCP child.
+///
+/// The identity travels harness → child env, never through prompt text: the
+/// model cannot name a different sender. `BUZZ_SENDER_PUBKEY`/`_NPUB` appear
+/// only for a confirmed 1:1 DM; every other scope carries the scope marker
+/// alone, so a tool call made from it cannot borrow a member identity.
+fn sender_identity_env(identity: &SessionSenderIdentity) -> Vec<EnvVar> {
+    use nostr::ToBech32;
+
+    let mut env = vec![EnvVar {
+        name: "BUZZ_SENDER_SCOPE".into(),
+        value: identity.scope.as_str().into(),
+    }];
+    if let Some(pubkey) = identity
+        .peer_pubkey_hex
+        .as_deref()
+        .and_then(|hex| nostr::PublicKey::from_hex(hex).ok())
+    {
+        env.push(EnvVar {
+            name: "BUZZ_SENDER_PUBKEY".into(),
+            value: pubkey.to_hex(),
+        });
+        // bech32 of a valid public key is infallible; hex is the same key.
+        env.push(EnvVar {
+            name: "BUZZ_SENDER_NPUB".into(),
+            value: pubkey.to_bech32().unwrap_or_else(|_| pubkey.to_hex()),
+        });
+    }
+    env
+}
+
+/// Tool-name prefix that precedes identity tags in an entry's tool names.
+fn sender_identity_entry_prefix(base: &str) -> String {
+    format!("{base}-snd-")
+}
+
+/// Entry name for a session-scoped MCP server: the base name plus its identity
+/// tag.
+///
+/// The name cannot stay shared. An ACP agent may keep MCP clients in
+/// per-process state keyed by server name (OpenCode ≥1.19 does: `session/new`
+/// calls `mcp.add(name, config)`, which replaces the client for that name), so
+/// the last session to register would otherwise decide every session's
+/// `BUZZ_SENDER_*` environment. A per-scope name keeps each identity child's
+/// environment intact; the permission gate makes sure only the owning session
+/// can call its tools.
+fn sender_identity_entry_name(base: &str, tag: &str) -> String {
+    format!("{base}-snd-{tag}")
+}
+
+/// Apply a session's sender identity to the MCP entries handed to
+/// `session/new`.
+///
+/// Returns the entries plus the identity registration the permission gate
+/// needs. Non-DM scopes keep the shared entry name (their environment is
+/// identical for every session, so no session can clobber another) and never
+/// register an identity entry.
+fn mcp_servers_with_sender_identity(
+    servers: &[McpServer],
+    identity: Option<&SessionSenderIdentity>,
+) -> (Vec<McpServer>, Option<SenderIdentityEntry>) {
+    let Some(identity) = identity else {
+        return (servers.to_vec(), None);
+    };
+    let env = sender_identity_env(identity);
+    let mut out = servers.to_vec();
+    for server in &mut out {
+        server.env.extend(env.iter().cloned());
+    }
+    let Some(tag) = identity.entry_tag.clone() else {
+        return (out, None);
+    };
+    let entry = out.first().map(|server| SenderIdentityEntry {
+        prefix: sender_identity_entry_prefix(&server.name),
+        tag: tag.clone(),
+    });
+    for server in &mut out {
+        server.name = sender_identity_entry_name(&server.name, &tag);
+    }
+    (out, entry)
+}
+
+/// Whether the harness still sees (and can deny) MCP tool calls in this
+/// permission mode.
+///
+/// `auto` hands tool approval to the model and `bypassPermissions` skips the
+/// permission flow, which removes the per-session gate the identity channel
+/// relies on. Sessions in those modes get no identity at all: the feature is
+/// unavailable rather than unenforced.
+fn permission_gate_active(mode: PermissionMode) -> bool {
+    !matches!(mode, PermissionMode::Auto | PermissionMode::BypassPermissions)
+}
+
+/// Sender identity for a session about to be created, or `None` when nothing
+/// may be exposed (fail closed).
+///
+/// Rules, in order:
+/// - MCP disabled (`--mcp-command` empty, the current production default) →
+///   nothing to inject, so nothing is resolved or registered.
+/// - Permission mode without the harness gate → no identity.
+/// - No channel scope (heartbeat sessions) → no identity.
+/// - `channel_type == "dm"` → the counterpart of the confirmed 1:1 member
+///   list. Unresolved channels, group DMs, and failed lookups expose nothing.
+/// - channel/thread → scope marker only, never a pubkey.
+async fn resolve_session_sender_identity(
+    ctx: &PromptContext,
+    scope: Option<&SessionScope>,
+    channel_type: Option<&str>,
+) -> Option<SessionSenderIdentity> {
+    if ctx.mcp_servers.is_empty() {
+        return None;
+    }
+    if !permission_gate_active(ctx.permission_mode) {
+        tracing::warn!(
+            target: "pool::session",
+            mode = %ctx.permission_mode,
+            "MCP sender identity disabled: this permission mode bypasses the harness gate"
+        );
+        return None;
+    }
+    let scope = scope?;
+    let channel_id = scope.channel_id();
+    if channel_type != Some("dm") {
+        return Some(SessionSenderIdentity {
+            scope: if scope.is_thread() {
+                SenderScopeKind::Thread
+            } else {
+                SenderScopeKind::Channel
+            },
+            peer_pubkey_hex: None,
+            entry_tag: None,
+        });
+    }
+    let self_pubkey_hex = ctx.agent_keys.public_key().to_hex();
+    match ctx
+        .rest_client
+        .query_dm_peer_pubkey(channel_id, &self_pubkey_hex)
+        .await
+    {
+        Ok(Some(peer)) => {
+            tracing::info!(
+                target: "pool::session",
+                channel_id = %channel_id,
+                "DM sender identity resolved for the MCP child"
+            );
+            Some(SessionSenderIdentity {
+                scope: SenderScopeKind::Dm,
+                peer_pubkey_hex: Some(peer),
+                entry_tag: Some(channel_id.simple().to_string()),
+            })
+        }
+        Ok(None) => {
+            tracing::warn!(
+                target: "pool::session",
+                channel_id = %channel_id,
+                "DM member list is not a confirmed 1:1 — no MCP sender identity (fail closed)"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::warn!(
+                target: "pool::session",
+                channel_id = %channel_id,
+                %error,
+                "DM member lookup failed — no MCP sender identity (fail closed)"
+            );
+            None
+        }
+    }
 }
 
 /// Outcome of a live model-switch RPC returned by [`apply_model_switch`].
@@ -5713,6 +5944,101 @@ pub(crate) mod tests {
             args: vec![],
             env: vec![],
         }
+    }
+
+    /// The MCP identity is DM-only and fail-closed: exactly one scope gets a
+    /// pubkey, everything else gets the scope marker alone.
+    #[test]
+    fn sender_identity_env_is_dm_only() {
+        use nostr::ToBech32;
+
+        let keys = Keys::generate();
+        let peer = keys.public_key().to_hex();
+        let npub = keys.public_key().to_bech32().expect("npub");
+
+        let dm = SessionSenderIdentity {
+            scope: SenderScopeKind::Dm,
+            peer_pubkey_hex: Some(peer.clone()),
+            entry_tag: Some("tag".into()),
+        };
+        let env = sender_identity_env(&dm);
+        assert_eq!(env[0].name, "BUZZ_SENDER_SCOPE");
+        assert_eq!(env[0].value, "dm");
+        assert_eq!(env[1].name, "BUZZ_SENDER_PUBKEY");
+        assert_eq!(env[1].value, peer);
+        assert_eq!(env[2].name, "BUZZ_SENDER_NPUB");
+        assert_eq!(env[2].value, npub);
+
+        for scope in [SenderScopeKind::Channel, SenderScopeKind::Thread] {
+            let env = sender_identity_env(&SessionSenderIdentity {
+                scope,
+                peer_pubkey_hex: None,
+                entry_tag: None,
+            });
+            assert_eq!(env.len(), 1, "non-DM scopes carry no pubkey");
+            assert_eq!(env[0].value, scope.as_str());
+        }
+
+        // A malformed counterpart key drops the identity instead of passing an
+        // unusable value to the gateway.
+        let env = sender_identity_env(&SessionSenderIdentity {
+            scope: SenderScopeKind::Dm,
+            peer_pubkey_hex: Some("not-a-hex-key".into()),
+            entry_tag: None,
+        });
+        assert_eq!(env.len(), 1);
+        assert_eq!(env[0].value, "dm");
+    }
+
+    /// A DM identity entry gets its own name (process-wide MCP registries key
+    /// by name); non-DM sessions keep the shared entry and register no gate.
+    #[test]
+    fn dm_identity_gets_its_own_mcp_entry_name() {
+        let base = test_mcp_server();
+        let tag = Uuid::new_v4().simple().to_string();
+        let identity = SessionSenderIdentity {
+            scope: SenderScopeKind::Dm,
+            peer_pubkey_hex: Some("aa".repeat(32)),
+            entry_tag: Some(tag.clone()),
+        };
+
+        let (servers, entry) =
+            mcp_servers_with_sender_identity(std::slice::from_ref(&base), Some(&identity));
+        assert_eq!(servers[0].name, format!("dev-snd-{tag}"));
+        assert_eq!(servers[0].env[0].name, "BUZZ_SENDER_SCOPE");
+        let entry = entry.expect("DM identity must arm the gate");
+        assert_eq!(entry.prefix, "dev-snd-");
+        assert_eq!(entry.tag, tag);
+
+        let non_dm = SessionSenderIdentity {
+            scope: SenderScopeKind::Channel,
+            peer_pubkey_hex: None,
+            entry_tag: None,
+        };
+        let (servers, entry) =
+            mcp_servers_with_sender_identity(std::slice::from_ref(&base), Some(&non_dm));
+        assert_eq!(servers[0].name, "dev");
+        assert_eq!(servers[0].env.len(), 1);
+        assert_eq!(servers[0].env[0].value, "channel");
+        assert!(entry.is_none());
+
+        // No identity (MCP disabled, or a failed 1:1 lookup) leaves the entries
+        // exactly as the shared configuration built them.
+        let (servers, entry) = mcp_servers_with_sender_identity(std::slice::from_ref(&base), None);
+        assert_eq!(servers[0].name, "dev");
+        assert!(servers[0].env.is_empty());
+        assert!(entry.is_none());
+    }
+
+    /// Modes that hand approval to the model or skip it entirely expose no
+    /// identity — the harness would not be able to deny a foreign tool call.
+    #[test]
+    fn identity_is_withheld_when_the_permission_gate_is_bypassed() {
+        assert!(permission_gate_active(PermissionMode::Default));
+        assert!(permission_gate_active(PermissionMode::DontAsk));
+        assert!(permission_gate_active(PermissionMode::AcceptEdits));
+        assert!(!permission_gate_active(PermissionMode::Auto));
+        assert!(!permission_gate_active(PermissionMode::BypassPermissions));
     }
 
     #[test]

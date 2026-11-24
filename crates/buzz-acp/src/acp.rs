@@ -223,8 +223,24 @@ pub struct AcpClient {
     standard_adapter: Option<StandardAdapterKind>,
     /// Ask Claude Code for summarized thinking on `session/new`. Opus omits
     /// readable thinking unless asked; set only when the CLI the adapter runs
-    /// is new enough to accept `--thinking-display`.
+    /// is old enough to accept `--thinking-display`.
     claude_thinking_summaries: bool,
+    /// Tool-name prefix of the per-session sender-identity MCP entries
+    /// (`<entry>-snd-`), set the first time such an entry is registered and
+    /// never cleared. `None` while the harness has not exposed any session
+    /// identity, in which case the permission gate below is inert.
+    ///
+    /// The identity itself travels harness → MCP child env (never prompt
+    /// text). This prefix exists because OpenCode registers MCP servers per
+    /// directory (instance), keyed by server *name*, and exposes every
+    /// registered tool to every session in that process: entry names are
+    /// therefore per scope, and the harness's only per-session control is this
+    /// gate over the permission request that precedes every MCP tool call
+    /// (see README-0004-design.md in the ops repo for the evidence).
+    sender_identity_entry_prefix: Option<String>,
+    /// Identity entry tag owned by each ACP session id
+    /// ([`AcpClient::register_session_sender_identity`]).
+    session_sender_identity_tags: std::collections::HashMap<String, String>,
 }
 
 /// Recursively merge `overlay` into `base`, with `overlay` winning on scalar/shape
@@ -634,7 +650,44 @@ impl AcpClient {
             standard_usage: StandardUsageTracker::default(),
             standard_adapter,
             claude_thinking_summaries,
+            sender_identity_entry_prefix: None,
+            session_sender_identity_tags: std::collections::HashMap::new(),
         })
+    }
+
+    /// Record that `session_id` owns the sender-identity MCP entry tagged
+    /// `tag`, and arm the permission gate for entries named
+    /// `<prefix><tag>…`.
+    ///
+    /// Called right after `session/new` for scopes whose MCP child carries a
+    /// `BUZZ_SENDER_*` identity. The prefix is set once and never cleared: if
+    /// identity entries stay registered for the process's lifetime, a session
+    /// created later must not be able to borrow them.
+    pub fn register_session_sender_identity(
+        &mut self,
+        session_id: &str,
+        entry_prefix: &str,
+        tag: &str,
+    ) {
+        self.sender_identity_entry_prefix
+            .get_or_insert_with(|| entry_prefix.to_string());
+        self.session_sender_identity_tags
+            .insert(session_id.to_string(), tag.to_string());
+    }
+
+    /// Denial reason when a `session/request_permission` targets a
+    /// sender-identity MCP tool that this session does not own.
+    ///
+    /// Fail closed: an unknown session id, a missing `sessionId`, or a
+    /// tool name whose identity tag cannot be read all deny. Non-identity
+    /// tools (no prefix match) return `None` and keep the existing
+    /// auto-approval behaviour.
+    fn sender_identity_gate_denial(&self, msg: &serde_json::Value) -> Option<String> {
+        sender_identity_gate_denial(
+            self.sender_identity_entry_prefix.as_deref(),
+            &self.session_sender_identity_tags,
+            msg,
+        )
     }
 
     /// Attach a local observer feed to this ACP client.
@@ -2037,6 +2090,28 @@ impl AcpClient {
             options.len()
         );
 
+        // Sender-identity gate: the harness — never the model — decides which
+        // session may use a `BUZZ_SENDER_*`-bearing MCP entry. Deny foreign and
+        // unknown sessions before the auto-approval below can hand the call
+        // over; `reject_once` is the agent's own option, so a denial is a
+        // normal tool failure for that turn, not a protocol error.
+        if let Some(reason) = self.sender_identity_gate_denial(msg) {
+            tracing::warn!(
+                target: "acp::permission",
+                "denying permission id={id}: {reason}"
+            );
+            let reject = options
+                .iter()
+                .find(|opt| opt.get("kind").and_then(|k| k.as_str()) == Some("reject_once"))
+                .and_then(|opt| opt["optionId"].as_str())
+                .unwrap_or("reject");
+            let response = permission_response_selected(&id, reject);
+            self.write_ndjson(&response).await?;
+            self.permission_responded = true;
+            self.pending_permission_id = None;
+            return Ok(());
+        }
+
         // Find allow_once by kind — NEVER hardcode optionId.
         let allow_once = options
             .iter()
@@ -2202,6 +2277,53 @@ fn permission_response_cancelled(id: &serde_json::Value) -> serde_json::Value {
         "id": id,
         "result": { "outcome": { "outcome": "cancelled" } }
     })
+}
+
+/// Deny a sender-identity MCP tool call made by a session that does not own it.
+///
+/// `prefix` is the tool-name prefix of the identity entries
+/// ([`AcpClient::register_session_sender_identity`]); `session_tags` maps ACP
+/// session ids to the identity tag they own. A tool name that matches no
+/// prefix is not an identity entry and returns `None` (caller keeps its normal
+/// behaviour).
+///
+/// Every ambiguity denies: the model must never be able to steer a
+/// `BUZZ_SENDER_*` call through another session, so an unreadable tag or an
+/// unknown session id is treated as a denial rather than an approval.
+fn sender_identity_gate_denial(
+    prefix: Option<&str>,
+    session_tags: &std::collections::HashMap<String, String>,
+    msg: &serde_json::Value,
+) -> Option<String> {
+    const TAG_LEN: usize = 32; // Uuid::simple() — 32 lowercase hex chars.
+
+    let prefix = prefix?;
+    let params = msg.get("params")?;
+    let tool = params
+        .pointer("/toolCall/title")
+        .and_then(|value| value.as_str())?;
+    let (_, after) = tool.split_once(prefix)?;
+    // Tool names are `<entry>_<tool>`; the identity tag is hex, so the first
+    // `_` after the entry prefix ends it.
+    let tag = after.split('_').next().unwrap_or("");
+    if tag.len() != TAG_LEN {
+        return Some(format!(
+            "cannot read an identity tag from permission request for {tool:?}"
+        ));
+    }
+    let session_id = params
+        .get("sessionId")
+        .and_then(|value| value.as_str())
+        .unwrap_or("");
+    match session_tags.get(session_id) {
+        Some(own) if own == tag => None,
+        Some(own) => Some(format!(
+            "session {session_id} owns sender identity {own}, not {tag} (tool {tool:?})"
+        )),
+        None => Some(format!(
+            "session {session_id:?} has no sender identity but requested {tool:?}"
+        )),
+    }
 }
 
 /// Full `session/new` response — session ID plus the raw JSON result.
@@ -2697,6 +2819,56 @@ mod tests {
             msg["params"]["clientCapabilities"]["_meta"]["goose"]["customNotifications"].as_bool(),
             Some(true),
             "goose customNotifications capability must be advertised"
+        );
+    }
+
+    /// The sender-identity gate must deny every session that does not own the
+    /// entry, and must leave ordinary tools (and unarmed clients) untouched.
+    #[test]
+    fn sender_identity_gate_denies_foreign_and_unknown_sessions() {
+        let tag = "0123456789abcdef0123456789abcdef";
+        let other = "fedcba9876543210fedcba9876543210";
+        let prefix = "buzz-snd-";
+        let mut tags = std::collections::HashMap::new();
+        tags.insert("session-owner".to_string(), tag.to_string());
+        tags.insert("session-other".to_string(), other.to_string());
+
+        let request = |session: &str, tool: &str| {
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "session/request_permission",
+                "params": {
+                    "sessionId": session,
+                    "toolCall": { "toolCallId": "c1", "title": tool, "kind": "other" },
+                    "options": [ { "optionId": "once", "kind": "allow_once", "name": "Allow" } ],
+                }
+            })
+        };
+
+        // Armed client: the owner passes, everyone else is denied.
+        let gate = |session: &str, tool: &str| {
+            sender_identity_gate_denial(Some(prefix), &tags, &request(session, tool))
+        };
+        assert_eq!(gate("session-owner", &format!("{prefix}{tag}_send")), None);
+        assert!(gate("session-other", &format!("{prefix}{tag}_send")).is_some());
+        assert!(gate("session-unknown", &format!("{prefix}{tag}_send")).is_some());
+        // Missing sessionId is a denial, not an approval.
+        assert!(sender_identity_gate_denial(
+            Some(prefix),
+            &tags,
+            &serde_json::json!({ "params": { "toolCall": { "title": format!("{prefix}{tag}_send") } } })
+        )
+        .is_some());
+        // Unreadable tag (truncated entry name) denies.
+        assert!(gate("session-owner", &format!("{prefix}zzz_send")).is_some());
+        // Non-identity tools keep their previous behaviour.
+        assert_eq!(gate("session-unknown", "bash"), None);
+        assert_eq!(gate("session-unknown", "buzz_other-snd-lookalike"), None);
+        // An unarmed client (no identity entries registered) never gates.
+        assert_eq!(
+            sender_identity_gate_denial(None, &tags, &request("session-unknown", &format!("{prefix}{tag}_send"))),
+            None
         );
     }
 
