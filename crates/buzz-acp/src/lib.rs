@@ -566,6 +566,22 @@ mod inbound_author_gate {
         pub(crate) fn into_parts(self) -> (relay::BuzzEvent, String, bool) {
             (self.buzz_event, self.effective_author, self.is_dm)
         }
+
+        /// Test-only constructor: other modules drive the post-gate stages
+        /// (subscription matching, queueing) without re-running the async gate,
+        /// and the capability fields stay private to this module.
+        #[cfg(test)]
+        pub(crate) fn test_authorized(
+            buzz_event: relay::BuzzEvent,
+            effective_author: &str,
+            is_dm: bool,
+        ) -> Self {
+            Self {
+                buzz_event,
+                effective_author: effective_author.to_string(),
+                is_dm,
+            }
+        }
     }
 
     /// Apply the configured raw-author policy after trusted workflow attribution.
@@ -807,24 +823,23 @@ impl AuthorizedNormalListenerEvent {
         self,
         rules: &[SubscriptionRule],
         agent_pubkey_hex: &str,
-        owner_pubkey: Option<&str>,
         dm_member_counts: &Arc<Mutex<HashMap<Uuid, usize>>>,
     ) -> Option<NormalListenerIngress> {
         let (buzz_event, effective_author, is_dm) = self.0.into_parts();
         // DM events carry no recipient `p` tag (the relay hides DM membership),
-        // so a require_mention rule can never match them. Waive the mention
-        // only where it is safe — owner-authored events in 1:1 DMs (see
-        // `config::dm_mention_waived`); group DMs and sibling agents keep
-        // their p-tag addressing. Author authorization already ran in the
-        // inbound author gate.
-        let author_is_owner = owner_pubkey == Some(effective_author.as_str());
+        // so a require_mention rule can never match them. Waive the mention in
+        // confirmed 1:1 DMs whatever the author (see `config::dm_mention_waived`):
+        // the author gate already admitted any relay member (0003), and in a
+        // 1:1 DM the sender is the only reader, so a mention has no audience
+        // left to protect. Group DMs and channels keep their p-tag
+        // addressing. Author authorization already ran in the inbound author
+        // gate.
         let waived = config::dm_mention_waived(
             is_dm,
             dm_member_counts
                 .lock()
                 .ok()
                 .and_then(|counts| counts.get(&buzz_event.channel_id).copied()),
-            author_is_owner,
         );
         let dm_rules: Vec<SubscriptionRule>;
         let rules_ref: &[SubscriptionRule] = if waived {
@@ -3203,7 +3218,7 @@ async fn run_harness(
     // and a startup lookup failure could never recover. Deliver every
     // dm-type channel to the process instead and let the in-process waiver
     // (config::dm_mention_waived) decide per event — it fails closed when
-    // the member count is unknown, so only confirmed 1:1 owner DMs get
+    // the member count is unknown, so only confirmed 1:1 DMs get
     // unmentioned wakes.
     let mut dm_waived_subs: HashSet<Uuid> = HashSet::new();
     for (channel_id, filter) in channel_filters.iter_mut() {
@@ -3766,7 +3781,7 @@ async fn run_harness(
                                             dm_member_counts.lock().unwrap().remove(&ch);
                                         }
                                         let waived_now =
-                                            config::dm_mention_waived(is_dm, count, true);
+                                            config::dm_mention_waived(is_dm, count);
                                         match (dm_waived_subs.contains(&ch), waived_now) {
                                             (false, true) | (true, false) => {
                                                 if let Some(mut filter) = config::
@@ -3829,7 +3844,7 @@ async fn run_harness(
                                                 }
                                             };
                                         }
-                                        if config::dm_mention_waived(is_dm, count, true) {
+                                        if config::dm_mention_waived(is_dm, count) {
                                             filter.require_mention = false;
                                             dm_waived_subs.insert(ch);
                                         } else if is_dm {
@@ -4074,7 +4089,6 @@ async fn run_harness(
                                     .match_subscription(
                                         &rules,
                                         &pubkey_hex,
-                                        owner_cache.get(),
                                         &dm_member_counts,
                                     )
                                     .await
@@ -10627,6 +10641,110 @@ mod edit_mention_admission_tests {
                 .await
                 .is_none(),
             "an edit that does not mention the agent must not wake it"
+        );
+    }
+}
+
+/// The in-process DM mention waiver after `patches/0004-dm-mention-open.patch`:
+/// a confirmed 1:1 DM (exactly two members) wakes the agent for any author —
+/// the author gate already admitted them (0003) and the sender is the only
+/// reader — while channels, group DMs and unresolved member counts keep the
+/// p-tag requirement. These tests drive the real post-gate admission path
+/// (`match_subscription`) with a mention-only rule, so they fail if the waiver
+/// stops being applied there.
+#[cfg(test)]
+mod dm_mention_waiver_tests {
+    use super::*;
+    use crate::edit_routing::test_support::message;
+
+    /// A mention-only rule scoped to `channel_id`, mirroring the shape of the
+    /// `mentions` startup rule.
+    fn mention_only_rule(channel_id: Uuid) -> Vec<SubscriptionRule> {
+        vec![SubscriptionRule {
+            name: "mentions".into(),
+            channels: filter::ChannelScope::List(vec![channel_id.to_string()]),
+            require_mention: true,
+            prompt_tag: Some("@mention".into()),
+            ..Default::default()
+        }]
+    }
+
+    fn counts(entries: &[(Uuid, usize)]) -> Arc<Mutex<HashMap<Uuid, usize>>> {
+        Arc::new(Mutex::new(entries.iter().copied().collect()))
+    }
+
+    /// Run one unmentioned message through the real post-gate admission path.
+    /// `None` is the production "authorized event matched no rule — dropping"
+    /// outcome.
+    async fn admit_unmentioned(
+        channel_id: Uuid,
+        is_dm: bool,
+        member_counts: &Arc<Mutex<HashMap<Uuid, usize>>>,
+    ) -> Option<NormalListenerIngress> {
+        let buzz_event = relay::BuzzEvent {
+            connection_generation: 0,
+            channel_id,
+            event: message(None),
+        };
+        AuthorizedNormalListenerEvent(
+            inbound_author_gate::AuthorizedListenerEvent::test_authorized(
+                buzz_event,
+                "non-owner-author",
+                is_dm,
+            ),
+        )
+        .match_subscription(
+            &mention_only_rule(channel_id),
+            "agent-pubkey",
+            member_counts,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn one_to_one_dm_from_a_non_owner_author_wakes_without_mention() {
+        let channel_id = Uuid::new_v4();
+        let ingress = admit_unmentioned(channel_id, true, &counts(&[(channel_id, 2)]))
+            .await
+            .expect(
+                "0004: a 1:1 DM from a non-owner author must be waived through the \
+                 mention rule — 0003 admitted the author, and the sender is the only \
+                 reader, so the mention has no audience left to protect",
+            );
+        assert_eq!(ingress.effective_author, "non-owner-author");
+    }
+
+    #[tokio::test]
+    async fn unresolved_member_count_keeps_the_mention_requirement() {
+        let channel_id = Uuid::new_v4();
+        assert!(
+            admit_unmentioned(channel_id, true, &counts(&[]))
+                .await
+                .is_none(),
+            "an unresolved member count stays fail-closed: the DM keeps its mention \
+             rule even for a non-owner author"
+        );
+    }
+
+    #[tokio::test]
+    async fn group_dm_keeps_the_mention_requirement() {
+        let channel_id = Uuid::new_v4();
+        assert!(
+            admit_unmentioned(channel_id, true, &counts(&[(channel_id, 3)]))
+                .await
+                .is_none(),
+            "a group DM has bystanders — an unmentioned message has no addressee"
+        );
+    }
+
+    #[tokio::test]
+    async fn channel_events_keep_the_mention_requirement() {
+        let channel_id = Uuid::new_v4();
+        assert!(
+            admit_unmentioned(channel_id, false, &counts(&[(channel_id, 2)]))
+                .await
+                .is_none(),
+            "0004 waives DMs only; a channel event must still carry a p-tag mention"
         );
     }
 }
