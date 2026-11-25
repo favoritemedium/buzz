@@ -6342,7 +6342,11 @@ mod agent_draft_prompt_tests {
         let prompt = include_str!("base_prompt.md");
         assert!(prompt.contains("pass real newline bytes through stdin"));
         assert!(prompt.contains("single-quoted shell strings preserve `\\n` literally"));
-        assert!(prompt.contains("buzz messages send ... --content -"));
+        assert!(prompt.contains("buzz messages send --channel <id> --content - <<'BUZZ_EOF'"));
+        // Regression guard: the base prompt must never teach printf-as-body
+        // (printf treats the text as a format string and truncates at the
+        // first literal '%' -- the OPSBO-111 long-DM truncation).
+        assert!(!prompt.contains("printf '"));
     }
 
     #[test]
