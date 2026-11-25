@@ -126,7 +126,7 @@ use std::time::Instant;
 
 use buzz_core::kind::{
     KIND_AGENT_OBSERVER_FRAME, KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION,
-    KIND_TYPING_INDICATOR,
+    KIND_STREAM_MESSAGE, KIND_TYPING_INDICATOR,
 };
 use futures_util::{SinkExt, StreamExt};
 use nostr::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag};
@@ -948,6 +948,22 @@ fn dm_peer_pubkey(members: &[String], self_pubkey_hex: &str) -> Option<String> {
     peers.next().is_none().then(|| peer.to_string())
 }
 
+/// One-line notice posted to a channel when the harness is added to it
+/// (OPSBO-112): members must know the bot reads all channel messages.
+pub const CHANNEL_JOIN_NOTICE: &str =
+    "Heads-up: I read all messages in this channel — @mention me to ask something.";
+
+/// Build the kind:9 join notice for `channel_id`: a plain channel message
+/// (`h` tag only, no reply tags), signed by the harness identity.
+pub fn build_channel_join_notice(keys: &Keys, channel_id: Uuid) -> Result<Event, RelayError> {
+    let h_tag = Tag::parse(["h", &channel_id.to_string()])
+        .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
+    let event = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), CHANNEL_JOIN_NOTICE)
+        .tags([h_tag])
+        .sign_with_keys(keys)?;
+    Ok(event)
+}
+
 impl HarnessRelay {
     /// Connect to relay and authenticate via NIP-42.
     /// `auth_tag` is an optional NIP-OA owner attestation included in the AUTH
@@ -1254,6 +1270,23 @@ impl HarnessRelay {
             .tags(tags)
             .sign_with_keys(&self.keys)?;
         Ok(event)
+    }
+
+    /// Best-effort post of the one-line join notice (build + publish).
+    ///
+    /// Failures are logged, never propagated: a missing notice must not
+    /// abort the membership handling that calls this.
+    pub async fn post_channel_join_notice(&self, channel_id: Uuid) {
+        match build_channel_join_notice(&self.keys, channel_id) {
+            Ok(event) => {
+                if let Err(error) = self.publish_event(event).await {
+                    warn!(channel_id = %channel_id, error = %error, "join notice not published");
+                }
+            }
+            Err(error) => {
+                warn!(channel_id = %channel_id, error = %error, "join notice not built");
+            }
+        }
     }
 
     /// Pins the floor `since` for membership notification replay.
@@ -4602,6 +4635,27 @@ mod resume_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The join notice is exactly one plain-text line in that channel
+    /// (kind:9 + `h` tag, no `e`/`p` tags). Mutation: a reply tag, a `p`
+    /// mention or a multi-line body → RED.
+    #[test]
+    fn join_notice_is_one_plain_line_in_the_channel() {
+        let keys = Keys::generate();
+        let channel = Uuid::new_v4();
+        let event = build_channel_join_notice(&keys, channel).expect("build join notice");
+
+        assert_eq!(event.kind, Kind::Custom(KIND_STREAM_MESSAGE as u16));
+        assert_eq!(event.pubkey, keys.public_key());
+        assert_eq!(event.content, CHANNEL_JOIN_NOTICE);
+        assert!(!event.content.contains('\n'), "the notice is a single line");
+        let tags: Vec<Vec<String>> = event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect();
+        assert_eq!(tags, vec![vec!["h".to_string(), channel.to_string()]]);
+    }
 
     #[test]
     fn channel_type_comes_from_the_first_t_tag_not_a_label() {

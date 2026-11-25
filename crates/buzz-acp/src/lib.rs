@@ -3728,6 +3728,14 @@ async fn run_harness(
                                 membership_newest_ts.insert(ch, ts);
 
                                 if kind_u32 == KIND_MEMBER_ADDED_NOTIFICATION {
+                                    // OPSBO-112 audit line: one per accepted
+                                    // notification (replays dedup on event id).
+                                    tracing::info!(
+                                        bot = %pubkey_hex,
+                                        channel_id = %ch,
+                                        event_id = %buzz_event.event.id.to_hex(),
+                                        "bot joined channel"
+                                    );
                                     // Clear removal tracking so sessions are not
                                     // stripped for a legitimately re-added channel.
                                     removed_channels.remove(&ch);
@@ -3868,12 +3876,28 @@ async fn run_harness(
                                             tracing::warn!("failed to subscribe to new channel {ch}: {e}");
                                         } else {
                                             subscribed_channel_ids.insert(ch);
+                                            // OPSBO-112: one heads-up per genuine join.
+                                            // A replayed add for a channel we were
+                                            // already subscribed to (startup discovery)
+                                            // takes the branch above, so a restart back
+                                            // inside the replay window cannot double-post.
+                                            // DMs already answer everything: no notice.
+                                            if !is_dm {
+                                                relay.post_channel_join_notice(ch).await;
+                                            }
                                         }
                                     } else {
                                         tracing::debug!(channel_id = %ch, "membership notification: no matching rules — skipping");
                                     }
                                 } else {
                                     subscribed_channel_ids.remove(&ch);
+                                    // OPSBO-112 audit line: logs only, never posts.
+                                    tracing::info!(
+                                        bot = %pubkey_hex,
+                                        channel_id = %ch,
+                                        event_id = %buzz_event.event.id.to_hex(),
+                                        "bot left channel"
+                                    );
                                     tracing::info!(channel_id = %ch, "membership notification: unsubscribing from channel");
                                     if let Err(e) = relay.unsubscribe_channel(ch).await {
                                         tracing::warn!("failed to unsubscribe from channel {ch}: {e}");
