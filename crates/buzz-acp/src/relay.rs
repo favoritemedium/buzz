@@ -129,7 +129,7 @@ use buzz_core::kind::{
     KIND_STREAM_MESSAGE, KIND_TYPING_INDICATOR,
 };
 use futures_util::{SinkExt, StreamExt};
-use nostr::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag};
+use nostr::{Event, EventBuilder, Keys, Kind, RelayUrl, Tag, Timestamp};
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio::time::timeout;
@@ -953,13 +953,34 @@ fn dm_peer_pubkey(members: &[String], self_pubkey_hex: &str) -> Option<String> {
 pub const CHANNEL_JOIN_NOTICE: &str =
     "Heads-up: I read all messages in this channel — @mention me to ask something.";
 
+/// `created_at` for the join notice (OPSBO-112 follow-up).
+///
+/// The desktop timeline sorts by `created_at` and only tiebreaks on the
+/// event id inside the same second
+/// (`desktop/src/shared/lib/eventOrder.ts`), so a notice posted in the same
+/// second as the relay's `member_joined` line (kind:40099) can render above
+/// it. The relay signs that line and then the kind:44100 notification with
+/// its own clock (`buzz-relay/src/handlers/side_effects.rs`: system message
+/// at :2177, notification at :2202 built without an explicit stamp at
+/// :1433), so one second above the notification is always after the line.
+/// `now_secs` keeps a delayed notice from being back-dated.
+pub fn join_notice_created_at(membership_created_at: u64, now_secs: u64) -> u64 {
+    membership_created_at.saturating_add(1).max(now_secs)
+}
+
 /// Build the kind:9 join notice for `channel_id`: a plain channel message
-/// (`h` tag only, no reply tags), signed by the harness identity.
-pub fn build_channel_join_notice(keys: &Keys, channel_id: Uuid) -> Result<Event, RelayError> {
+/// (`h` tag only, no reply tags), signed by the harness identity and stamped
+/// `created_at` — see [`join_notice_created_at`].
+pub fn build_channel_join_notice(
+    keys: &Keys,
+    channel_id: Uuid,
+    created_at: u64,
+) -> Result<Event, RelayError> {
     let h_tag = Tag::parse(["h", &channel_id.to_string()])
         .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
     let event = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), CHANNEL_JOIN_NOTICE)
         .tags([h_tag])
+        .custom_created_at(Timestamp::from(created_at))
         .sign_with_keys(keys)?;
     Ok(event)
 }
@@ -1274,10 +1295,16 @@ impl HarnessRelay {
 
     /// Best-effort post of the one-line join notice (build + publish).
     ///
+    /// `membership_created_at` is the `created_at` of the kind:44100
+    /// notification that triggered the join; the notice is stamped just after
+    /// it so the desktop timeline shows the membership line first
+    /// (OPSBO-112 follow-up, see [`join_notice_created_at`]).
+    ///
     /// Failures are logged, never propagated: a missing notice must not
     /// abort the membership handling that calls this.
-    pub async fn post_channel_join_notice(&self, channel_id: Uuid) {
-        match build_channel_join_notice(&self.keys, channel_id) {
+    pub async fn post_channel_join_notice(&self, channel_id: Uuid, membership_created_at: u64) {
+        let created_at = join_notice_created_at(membership_created_at, unix_now_secs());
+        match build_channel_join_notice(&self.keys, channel_id, created_at) {
             Ok(event) => {
                 if let Err(error) = self.publish_event(event).await {
                     warn!(channel_id = %channel_id, error = %error, "join notice not published");
@@ -4637,17 +4664,21 @@ mod tests {
     use super::*;
 
     /// The join notice is exactly one plain-text line in that channel
-    /// (kind:9 + `h` tag, no `e`/`p` tags). Mutation: a reply tag, a `p`
-    /// mention or a multi-line body → RED.
+    /// (kind:9 + `h` tag, no `e`/`p` tags), stamped at the caller's
+    /// `created_at`. Mutation: a reply tag, a `p` mention, a multi-line body
+    /// or an ignored stamp → RED.
     #[test]
     fn join_notice_is_one_plain_line_in_the_channel() {
         let keys = Keys::generate();
         let channel = Uuid::new_v4();
-        let event = build_channel_join_notice(&keys, channel).expect("build join notice");
+        let stamped = 1_700_000_000;
+        let event =
+            build_channel_join_notice(&keys, channel, stamped).expect("build join notice");
 
         assert_eq!(event.kind, Kind::Custom(KIND_STREAM_MESSAGE as u16));
         assert_eq!(event.pubkey, keys.public_key());
         assert_eq!(event.content, CHANNEL_JOIN_NOTICE);
+        assert_eq!(event.created_at.as_secs(), stamped);
         assert!(!event.content.contains('\n'), "the notice is a single line");
         let tags: Vec<Vec<String>> = event
             .tags
@@ -4655,6 +4686,20 @@ mod tests {
             .map(|tag| tag.as_slice().to_vec())
             .collect();
         assert_eq!(tags, vec![vec!["h".to_string(), channel.to_string()]]);
+    }
+
+    /// The notice must sort AFTER the membership line that triggered it:
+    /// strictly greater `created_at` than the kind:44100 notification, and
+    /// never behind `now`. Mutation: drop the `+1` or back-date to
+    /// `membership_created_at` → RED.
+    #[test]
+    fn join_notice_timestamp_sorts_after_the_membership_notification() {
+        assert_eq!(join_notice_created_at(1_000, 1_000), 1_001);
+        // A slow turn (posting more than a second later) keeps its own clock.
+        assert_eq!(join_notice_created_at(1_000, 1_010), 1_010);
+        assert!(join_notice_created_at(1_000, 1_000) > 1_000);
+        // A clock-skewed far-future notification still gets +1, no overflow.
+        assert_eq!(join_notice_created_at(u64::MAX, 1), u64::MAX);
     }
 
     #[test]

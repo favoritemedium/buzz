@@ -3882,8 +3882,11 @@ async fn run_harness(
                                             // takes the branch above, so a restart back
                                             // inside the replay window cannot double-post.
                                             // DMs already answer everything: no notice.
+                                            // `ts` is the notification's created_at:
+                                            // the notice is stamped after it so the
+                                            // timeline shows "added by" first (0007).
                                             if !is_dm {
-                                                relay.post_channel_join_notice(ch).await;
+                                                relay.post_channel_join_notice(ch, ts).await;
                                             }
                                         }
                                     } else {
