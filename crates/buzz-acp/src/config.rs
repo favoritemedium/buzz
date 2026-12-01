@@ -490,6 +490,16 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_RESPOND_TO_ALLOWLIST", value_delimiter = ',')]
     pub respond_to_allowlist: Option<Vec<String>>,
 
+    /// One-line reply sent to authors the inbound author gate refuses
+    /// (`--respond-to-refuse` / `BUZZ_ACP_RESPOND_TO_REFUSE`, OPSBO-118).
+    /// Unset, empty or whitespace-only = refuse silently (the default and
+    /// exactly the pre-0009 behaviour). The value must be a single line of at
+    /// most 200 characters; a newline or other control character is a startup
+    /// error instead of a silently mangled message. Ignored when
+    /// `--respond-to` is `nobody`, which stays fully silent.
+    #[arg(long, env = "BUZZ_ACP_RESPOND_TO_REFUSE")]
+    pub respond_to_refuse: Option<String>,
+
     /// Comma-separated list of allowed `--respond-to` modes.
     /// When set, the harness rejects startup if `--respond-to` is not in this list.
     /// Modes: owner-only, allowlist, anyone, nobody.
@@ -625,6 +635,11 @@ pub struct Config {
     pub respond_to_allowlist: HashSet<String>,
     /// Allowed `respond_to` modes. Empty = all modes allowed.
     pub allowed_respond_to: Vec<String>,
+    /// One-line reply sent to authors the inbound author gate refuses
+    /// (`--respond-to-refuse` / `BUZZ_ACP_RESPOND_TO_REFUSE`). `None` = refuse
+    /// silently (the default and exactly the pre-0009 behaviour). Never set
+    /// when `respond_to == Nobody`, which stays fully silent.
+    pub respond_to_refuse: Option<String>,
     /// Per-persona env vars to inject at agent spawn time (e.g., GOOSE_PROVIDER, GOOSE_MODEL, BUZZ_AGENT_MODEL).
     /// Populated from persona pack resolution. Empty when no pack is configured.
     pub persona_env_vars: Vec<(String, String)>,
@@ -766,6 +781,44 @@ fn validate_allowlist(entries: &[String]) -> Result<HashSet<String>, ConfigError
         validated.insert(trimmed);
     }
     Ok(validated)
+}
+
+/// Maximum length, in characters, of the configured one-line refusal reply.
+///
+/// The message is published verbatim as one channel message; 200 characters is
+/// a chat line, not a template.
+pub const RESPOND_TO_REFUSE_MAX_CHARS: usize = 200;
+
+/// Validate the configured one-line refusal reply (`--respond-to-refuse` /
+/// `BUZZ_ACP_RESPOND_TO_REFUSE`, OPSBO-118).
+///
+/// `None` means "refuse silently" and is returned for an unset, empty or
+/// whitespace-only value — the default and exactly the pre-0009 behaviour.
+/// Surrounding whitespace around a configured message is trimmed (a shell
+/// value with a stray space still works); an *interior* control character or a
+/// message longer than [`RESPOND_TO_REFUSE_MAX_CHARS`] is rejected at startup,
+/// never truncated or split: the harness must not invent or mangle a line the
+/// operator wrote.
+pub fn validate_refuse_reply(raw: Option<String>) -> Result<Option<String>, ConfigError> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some(control) = trimmed.chars().find(|c| c.is_control()) {
+        return Err(ConfigError::ConfigFile(format!(
+            "BUZZ_ACP_RESPOND_TO_REFUSE must be a single line: found control character {control:?}"
+        )));
+    }
+    let chars = trimmed.chars().count();
+    if chars > RESPOND_TO_REFUSE_MAX_CHARS {
+        return Err(ConfigError::ConfigFile(format!(
+            "BUZZ_ACP_RESPOND_TO_REFUSE is {chars} characters long (max {RESPOND_TO_REFUSE_MAX_CHARS})"
+        )));
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 /// Validate the `--multiple-event-handling` / `--dedup` combination.
@@ -1188,6 +1241,26 @@ impl Config {
             Vec::new()
         };
 
+        // OPSBO-118: one-line refusal reply. `nobody` stays fully silent, so a
+        // configured message is dropped there without validation — an operator
+        // who disabled all responses must not have startup fail on a message
+        // the harness will never send.
+        let respond_to_refuse = if matches!(args.respond_to, RespondTo::Nobody) {
+            if args
+                .respond_to_refuse
+                .as_deref()
+                .is_some_and(|raw| !raw.trim().is_empty())
+            {
+                tracing::warn!(
+                    "BUZZ_ACP_RESPOND_TO_REFUSE is ignored with --respond-to=nobody \
+                     (nobody stays silent)"
+                );
+            }
+            None
+        } else {
+            validate_refuse_reply(args.respond_to_refuse)?
+        };
+
         // Spawned desktop agents now carry a complete instance snapshot. Team
         // instructions arrive independently so they can be layered at runtime.
         let mut persona_env_vars = Vec::new();
@@ -1250,6 +1323,7 @@ impl Config {
             respond_to: args.respond_to,
             respond_to_allowlist,
             allowed_respond_to,
+            respond_to_refuse,
             persona_env_vars,
             has_generated_codex_config,
             relay_observer: args.relay_observer,
@@ -1280,8 +1354,15 @@ impl Config {
             modes.sort();
             format!(" allowed_respond_to=[{}]", modes.join(","))
         };
+        // OPSBO-118: the configured refusal text itself is operator copy and
+        // stays out of the journal; `refuse=on` is what an operator greps for.
+        let refuse_detail = if self.respond_to_refuse.is_some() {
+            " refuse=on"
+        } else {
+            " refuse=off"
+        };
         format!(
-            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}",
+            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}{}",
             self.relay_url,
             self.keys.public_key().to_hex(),
             self.agent_command,
@@ -1305,6 +1386,7 @@ impl Config {
             self.permission_mode,
             respond_to_detail,
             allowed_respond_to_detail,
+            refuse_detail,
         )
     }
 }
@@ -1628,6 +1710,7 @@ mod tests {
             respond_to: RespondTo::Anyone,
             respond_to_allowlist: HashSet::new(),
             allowed_respond_to: Vec::new(),
+            respond_to_refuse: None,
             persona_env_vars: vec![],
             has_generated_codex_config: false,
             relay_observer: false,
@@ -3307,5 +3390,167 @@ channels = "ALL"
         assert!(!dm_mention_waived(true, None));
         // A member-less member-list event cannot be trusted as 1:1 either.
         assert!(!dm_mention_waived(true, Some(0)));
+    }
+
+    // ── respond_to_refuse (OPSBO-118 / 0009) ─────────────────────────────────
+    // The one-line refusal reply. Unset/empty/whitespace is OFF (today's
+    // silent drop); a configured value must be a single line of at most
+    // RESPOND_TO_REFUSE_MAX_CHARS characters and is rejected, not mangled,
+    // otherwise; `nobody` ignores the var entirely.
+
+    #[test]
+    fn refuse_reply_unset_is_silent() {
+        assert_eq!(
+            validate_refuse_reply(None).expect("unset is not an error"),
+            None
+        );
+    }
+
+    #[test]
+    fn refuse_reply_empty_or_whitespace_is_silent() {
+        for raw in ["", " ", "\t", "\n", "  \r\n "] {
+            assert_eq!(
+                validate_refuse_reply(Some(raw.to_string())).expect("whitespace is not an error"),
+                None,
+                "{raw:?} must mean \"no refusal reply\""
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_reply_trims_surrounding_whitespace() {
+        assert_eq!(
+            validate_refuse_reply(Some("  I only answer my owner.  ".to_string()))
+                .expect("a plain line is valid"),
+            Some("I only answer my owner.".to_string())
+        );
+    }
+
+    #[test]
+    fn refuse_reply_at_the_limit_is_accepted() {
+        let line = "x".repeat(RESPOND_TO_REFUSE_MAX_CHARS);
+        assert_eq!(
+            validate_refuse_reply(Some(line.clone())).expect("exactly the limit must pass"),
+            Some(line),
+        );
+        // Multi-byte characters count as characters, not bytes.
+        let emoji = "🐝".repeat(RESPOND_TO_REFUSE_MAX_CHARS);
+        assert_eq!(
+            validate_refuse_reply(Some(emoji.clone())).expect("200 emoji must pass"),
+            Some(emoji)
+        );
+    }
+
+    #[test]
+    fn refuse_reply_over_the_limit_is_rejected() {
+        let line = "x".repeat(RESPOND_TO_REFUSE_MAX_CHARS + 1);
+        let error = validate_refuse_reply(Some(line)).unwrap_err().to_string();
+        assert!(
+            error.contains("201 characters"),
+            "error must name the length: {error}"
+        );
+        assert!(
+            error.contains("max 200"),
+            "error must name the limit: {error}"
+        );
+    }
+
+    #[test]
+    fn refuse_reply_with_a_newline_is_rejected() {
+        for raw in ["line one\nline two", "line one\rline two", "line\ttwo"] {
+            let error = validate_refuse_reply(Some(raw.to_string()))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("must be a single line"),
+                "error must name the single-line rule: {error}"
+            );
+        }
+    }
+
+    /// `nobody` is absolute: the var is ignored (and not even validated), so an
+    /// over-long or multi-line value cannot stop a silent unit from starting.
+    #[test]
+    fn refuse_reply_is_ignored_by_nobody() {
+        let too_long = "x".repeat(RESPOND_TO_REFUSE_MAX_CHARS + 50);
+        for raw in ["I only answer my owner.", too_long.as_str(), "a\nb"] {
+            let args = CliArgs::try_parse_from([
+                "buzz-acp",
+                "--private-key",
+                TEST_PRIVATE_KEY,
+                "--respond-to",
+                "nobody",
+                "--respond-to-refuse",
+                raw,
+            ])
+            .expect("clap should parse args");
+            let config = Config::from_args(args)
+                .unwrap_or_else(|e| panic!("nobody + {raw:?} must start: {e}"));
+            assert_eq!(
+                config.respond_to_refuse, None,
+                "nobody must ignore the refusal reply ({raw:?})"
+            );
+            assert!(
+                config.summary().contains("refuse=off"),
+                "the snapshot must report refuse=off for nobody: {}",
+                config.summary()
+            );
+        }
+    }
+
+    #[test]
+    fn refuse_reply_reaches_config_from_cli() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--respond-to",
+            "owner-only",
+            "--respond-to-refuse",
+            "Sorry — I only take requests from my owner.",
+        ])
+        .expect("clap should parse args");
+        let config = Config::from_args(args).expect("a valid one-liner must start");
+        assert_eq!(
+            config.respond_to_refuse.as_deref(),
+            Some("Sorry — I only take requests from my owner.")
+        );
+    }
+
+    #[test]
+    fn refuse_reply_newline_is_a_startup_error() {
+        let args = CliArgs::try_parse_from([
+            "buzz-acp",
+            "--private-key",
+            TEST_PRIVATE_KEY,
+            "--respond-to-refuse",
+            "first line\nsecond line",
+        ])
+        .expect("clap should parse args");
+        let error = Config::from_args(args).unwrap_err().to_string();
+        assert!(
+            error.contains("single line"),
+            "a multi-line refusal must fail startup: {error}"
+        );
+    }
+
+    #[test]
+    fn summary_reports_refuse_on_and_off() {
+        let mut config = test_config(SubscribeMode::Mentions);
+        assert!(
+            config.summary().contains("refuse=off"),
+            "default must report refuse=off: {}",
+            config.summary()
+        );
+        config.respond_to_refuse = Some("I only answer my owner.".into());
+        let summary = config.summary();
+        assert!(
+            summary.contains("refuse=on"),
+            "a configured refusal must report refuse=on: {summary}"
+        );
+        assert!(
+            !summary.contains("I only answer my owner."),
+            "the operator's copy must not leak into the journal: {summary}"
+        );
     }
 }

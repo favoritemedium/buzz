@@ -985,6 +985,50 @@ pub fn build_channel_join_notice(
     Ok(event)
 }
 
+/// `created_at` for a one-line refusal reply (0009, OPSBO-118).
+///
+/// Same ordering rule as the 0007 join notice
+/// ([`join_notice_created_at`]): the reply must sort strictly below the event
+/// it answers, because the desktop timeline sorts by `created_at` and only
+/// tiebreaks on the event id inside the same second
+/// (`desktop/src/shared/lib/eventOrder.ts`). `now_secs` keeps a delayed reply
+/// from being back-dated.
+pub fn refusal_reply_created_at(triggering_created_at: u64, now_secs: u64) -> u64 {
+    join_notice_created_at(triggering_created_at, now_secs)
+}
+
+/// Build the kind:9 one-line refusal reply for `channel_id` (0009, OPSBO-118).
+///
+/// `reply_to_event_id = Some(id)` threads the reply under the mentioning event
+/// (NIP-10 `e` tag with the `reply` marker) as the channel refusal requires;
+/// `None` is the DM shape — a plain channel message with the `h` tag only.
+/// Signed by the harness identity and stamped `created_at` — see
+/// [`refusal_reply_created_at`].
+pub fn build_refusal_reply(
+    keys: &Keys,
+    channel_id: Uuid,
+    message: &str,
+    reply_to_event_id: Option<&str>,
+    created_at: u64,
+) -> Result<Event, RelayError> {
+    let h_tag = Tag::parse(["h", &channel_id.to_string()])
+        .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
+    let mut tags = vec![h_tag];
+    if let Some(event_id) = reply_to_event_id {
+        // NIP-10 reply marker, the same shape the typing indicator and the
+        // prompt path use for a thread parent.
+        tags.push(
+            Tag::parse(["e", event_id, "", "reply"])
+                .map_err(|e| RelayError::AuthFailed(e.to_string()))?,
+        );
+    }
+    let event = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), message)
+        .tags(tags)
+        .custom_created_at(Timestamp::from(created_at))
+        .sign_with_keys(keys)?;
+    Ok(event)
+}
+
 impl HarnessRelay {
     /// Connect to relay and authenticate via NIP-42.
     /// `auth_tag` is an optional NIP-OA owner attestation included in the AUTH
@@ -1312,6 +1356,43 @@ impl HarnessRelay {
             }
             Err(error) => {
                 warn!(channel_id = %channel_id, error = %error, "join notice not built");
+            }
+        }
+    }
+
+    /// Best-effort post of the one-line refusal reply (build + publish).
+    ///
+    /// `reply_to_event_id` is `Some` for a channel mention (the reply threads
+    /// under the mentioning event) and `None` for a confirmed 1:1 DM (a plain
+    /// kind:9 in the DM channel). `triggering_created_at` is the refused
+    /// event's `created_at`; the reply is stamped strictly after it so the
+    /// desktop timeline keeps the triggering message first (0007 ordering
+    /// rule, see [`refusal_reply_created_at`]).
+    ///
+    /// Failures are logged, never propagated: a missing refusal line must not
+    /// abort the inbound handling that calls this (OPSBO-118).
+    pub async fn post_refusal_reply(
+        &self,
+        channel_id: Uuid,
+        message: &str,
+        reply_to_event_id: Option<&str>,
+        triggering_created_at: u64,
+    ) {
+        let created_at = refusal_reply_created_at(triggering_created_at, unix_now_secs());
+        match build_refusal_reply(
+            &self.keys,
+            channel_id,
+            message,
+            reply_to_event_id,
+            created_at,
+        ) {
+            Ok(event) => {
+                if let Err(error) = self.publish_event(event).await {
+                    warn!(channel_id = %channel_id, error = %error, "refusal reply not published");
+                }
+            }
+            Err(error) => {
+                warn!(channel_id = %channel_id, error = %error, "refusal reply not built");
             }
         }
     }
@@ -4700,6 +4781,88 @@ mod tests {
         assert!(join_notice_created_at(1_000, 1_000) > 1_000);
         // A clock-skewed far-future notification still gets +1, no overflow.
         assert_eq!(join_notice_created_at(u64::MAX, 1), u64::MAX);
+    }
+
+    /// The channel refusal reply is one kind:9 line threaded under the
+    /// mentioning event: `h` tag first, then the NIP-10 `e` … `reply` tag, and
+    /// the caller's stamp. Mutation: drop the `e` tag, use `p` instead, drop
+    /// the marker, or ignore the stamp → RED.
+    #[test]
+    fn refusal_reply_threads_under_the_mentioning_event() {
+        let keys = Keys::generate();
+        let channel = Uuid::new_v4();
+        let mentioned = "a1b2c3".repeat(10) + "a1b2";
+        let stamped = 1_700_000_123;
+        let event = build_refusal_reply(
+            &keys,
+            channel,
+            "Sorry — I only take requests from my owner.",
+            Some(&mentioned),
+            stamped,
+        )
+        .expect("build refusal reply");
+
+        assert_eq!(event.kind, Kind::Custom(KIND_STREAM_MESSAGE as u16));
+        assert_eq!(event.pubkey, keys.public_key());
+        assert_eq!(event.content, "Sorry — I only take requests from my owner.");
+        assert_eq!(event.created_at.as_secs(), stamped);
+        let tags: Vec<Vec<String>> = event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect();
+        assert_eq!(
+            tags,
+            vec![
+                vec!["h".to_string(), channel.to_string()],
+                vec![
+                    "e".to_string(),
+                    mentioned.clone(),
+                    String::new(),
+                    "reply".to_string()
+                ],
+            ]
+        );
+    }
+
+    /// The DM refusal shape is a plain channel message in the DM channel: `h`
+    /// tag only, no `e` tag to thread under. Mutation: add any reply tag → RED.
+    #[test]
+    fn dm_refusal_reply_is_a_plain_channel_message() {
+        let keys = Keys::generate();
+        let channel = Uuid::new_v4();
+        let event = build_refusal_reply(&keys, channel, "Not here for that.", None, 1_700_000_999)
+            .expect("build DM refusal reply");
+
+        assert_eq!(event.kind, Kind::Custom(KIND_STREAM_MESSAGE as u16));
+        assert_eq!(event.content, "Not here for that.");
+        let tags: Vec<Vec<String>> = event
+            .tags
+            .iter()
+            .map(|tag| tag.as_slice().to_vec())
+            .collect();
+        assert_eq!(tags, vec![vec!["h".to_string(), channel.to_string()]]);
+    }
+
+    /// The reply must sort AFTER the refused event: strictly greater
+    /// `created_at`, and never behind `now`. Mutation: drop the `+1`, or
+    /// back-date to the triggering event → RED.
+    #[test]
+    fn refusal_reply_timestamp_sorts_after_the_triggering_event() {
+        assert_eq!(refusal_reply_created_at(1_000, 1_000), 1_001);
+        // A slow turn (publishing more than a second later) keeps its clock.
+        assert_eq!(refusal_reply_created_at(1_000, 1_010), 1_010);
+        assert!(
+            refusal_reply_created_at(1_000, 1_000) > 1_000,
+            "strictly after the trigger"
+        );
+        // A clock-skewed far-future trigger still gets +1, no overflow.
+        assert_eq!(refusal_reply_created_at(u64::MAX, 1), u64::MAX);
+        // The 0007 join notice and this reply share the rule.
+        assert_eq!(
+            refusal_reply_created_at(1_000, 1_000),
+            join_notice_created_at(1_000, 1_000)
+        );
     }
 
     #[test]

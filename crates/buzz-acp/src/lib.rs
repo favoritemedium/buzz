@@ -544,6 +544,44 @@ mod inbound_author_gate {
         pub(crate) effective_author: String,
         pub(crate) allowed: bool,
         pub(crate) is_dm: bool,
+        /// 0009: the operator's one-line refusal reply, when this event was
+        /// refused *and* a reply is owed — `Some` only with
+        /// `BUZZ_ACP_RESPOND_TO_REFUSE` configured and `respond_to != nobody`.
+        pub(crate) refuse_message: Option<String>,
+    }
+
+    /// The complete raw-author policy verdict for one event (0009).
+    ///
+    /// `allowed` is the pre-0009 answer; `refuse` additionally says the unit
+    /// owes the sender the configured one-line refusal reply instead of a
+    /// silent drop.
+    pub(crate) struct InboundAuthorPolicy {
+        pub(crate) allowed: bool,
+        pub(crate) refuse: bool,
+    }
+
+    /// 0009: an event the author policy refused, with everything the one-line
+    /// refusal reply needs.
+    pub(crate) struct RefusedListenerEvent {
+        /// The refused event: the channel id, the triggering event id and
+        /// `created_at`, and the raw author pubkey all come from here.
+        pub(crate) buzz_event: relay::BuzzEvent,
+        /// The author the policy judged (workflow attribution applied).
+        pub(crate) effective_author: String,
+        /// The gate's own DM classification (fail-closed).
+        pub(crate) is_dm: bool,
+        /// The configured one-line reply, when one is owed to the sender;
+        /// `None` is the pre-0009 silent drop.
+        pub(crate) reply: Option<String>,
+    }
+
+    /// Verdict of the listener author boundary.
+    pub(crate) enum ListenerAuthorAdmission {
+        Authorized(AuthorizedListenerEvent),
+        /// The author was refused. The caller still has the pre-0009 option of
+        /// dropping it silently (`reply == None`); the normal listener answers
+        /// with the configured line when `reply` is `Some` (0009).
+        Refused(RefusedListenerEvent),
     }
 
     /// An event that passed the complete listener author boundary.
@@ -588,30 +626,51 @@ mod inbound_author_gate {
     ///
     /// This stays private to the gate module so neither listener can bypass
     /// workflow attribution by calling the raw-signer policy directly.
-    async fn author_allowed(
+    ///
+    /// DM semantics are the 0003 rule (`patches/0003-dm-gate.patch`): a DM is a
+    /// private 1:1 conversation, so ANY relay member may talk to the bot there
+    /// regardless of the channel-facing `respond_to` policy, and `Nobody`
+    /// disables DMs entirely. 0009 adds one opt-in: when the unit configured a
+    /// one-line refusal reply (`refuse_reply`), a *confirmed* 1:1 DM
+    /// (`dm_member_count == Some(2)`) is policed by the channel-facing modes
+    /// like a channel event, and a refused author is owed that line (`refuse`)
+    /// instead of the pre-0009 silent drop. An unknown or non-1:1 member count
+    /// keeps the 0003 rule — a failed classification must never silently close
+    /// DMs. `Nobody` never earns a reply, and the config layer additionally
+    /// drops the message before it reaches here.
+    #[allow(clippy::too_many_arguments)]
+    async fn author_policy(
         respond_to: &RespondTo,
         allowlist: &HashSet<String>,
         author: &str,
         is_dm: bool,
+        dm_member_count: Option<usize>,
+        refuse_reply: Option<&str>,
         owner_cache: &OwnerCache,
         rest_client: &relay::RestClient,
-    ) -> bool {
-        if is_dm {
-            // DMs are private 1:1 conversations — the only visible recipient is
-            // the sender, so ANY relay member may talk to the bot there,
-            // regardless of the channel-facing respond_to policy (channels keep
-            // owner/allowlist rules; DMs need no @mention either). Nobody still
-            // disables DMs entirely.
-            return !matches!(respond_to, RespondTo::Nobody);
-        }
-        match respond_to {
-            RespondTo::Anyone => true,
-            RespondTo::Nobody => false,
-            RespondTo::OwnerOnly => is_owner_or_sibling(author, owner_cache, rest_client).await,
-            RespondTo::Allowlist => {
+    ) -> InboundAuthorPolicy {
+        // Channel events are always decided by the channel-facing modes; a DM
+        // only when the refuse opt-in confirms a 1:1 conversation.
+        let strict = !is_dm || (refuse_reply.is_some() && dm_member_count == Some(2));
+        let allowed = match (strict, respond_to) {
+            (false, RespondTo::Nobody) => false,
+            (false, _) => true,
+            (true, RespondTo::Anyone) => true,
+            (true, RespondTo::Nobody) => false,
+            (true, RespondTo::OwnerOnly) => {
+                is_owner_or_sibling(author, owner_cache, rest_client).await
+            }
+            (true, RespondTo::Allowlist) => {
                 allowlist.contains(author)
                     || is_owner_or_sibling(author, owner_cache, rest_client).await
             }
+        };
+        InboundAuthorPolicy {
+            allowed,
+            refuse: !allowed
+                && strict
+                && refuse_reply.is_some()
+                && !matches!(respond_to, RespondTo::Nobody),
         }
     }
 
@@ -624,11 +683,42 @@ mod inbound_author_gate {
         owner_cache: &OwnerCache,
         rest_client: &relay::RestClient,
     ) -> bool {
-        author_allowed(
+        // The pre-0009 entry point: no refusal configuration, so the DM rule is
+        // 0003 and a refusal is always a silent drop.
+        author_policy(
             respond_to,
             allowlist,
             author,
             is_dm,
+            None,
+            None,
+            owner_cache,
+            rest_client,
+        )
+        .await
+        .allowed
+    }
+
+    /// Test-only 0009 entry point: the full verdict, refusal included.
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn test_author_policy(
+        respond_to: &RespondTo,
+        allowlist: &HashSet<String>,
+        author: &str,
+        is_dm: bool,
+        dm_member_count: Option<usize>,
+        refuse_reply: Option<&str>,
+        owner_cache: &OwnerCache,
+        rest_client: &relay::RestClient,
+    ) -> InboundAuthorPolicy {
+        author_policy(
+            respond_to,
+            allowlist,
+            author,
+            is_dm,
+            dm_member_count,
+            refuse_reply,
             owner_cache,
             rest_client,
         )
@@ -683,6 +773,7 @@ mod inbound_author_gate {
         /// Both production listeners call this exact boundary. Identity refresh
         /// cannot be omitted independently of authorization; the raw-author
         /// policy and relay identity are private to this module.
+        #[allow(clippy::too_many_arguments)]
         pub(crate) async fn evaluate_listener_event(
             &mut self,
             buzz_event: &relay::BuzzEvent,
@@ -691,6 +782,8 @@ mod inbound_author_gate {
             owner_cache: &OwnerCache,
             channel_info: &pool::ChannelInfoResolver,
             rest_client: &relay::RestClient,
+            refuse_reply: Option<&str>,
+            dm_member_count: Option<usize>,
         ) -> InboundAuthorGateDecision {
             // Retry failed startup discovery on generation 0 as well as failed
             // reconnect refreshes. Only an authoritative result completes the
@@ -711,10 +804,13 @@ mod inbound_author_gate {
                 is_dm,
                 owner_cache,
                 rest_client,
+                refuse_reply,
+                dm_member_count,
             )
             .await
         }
 
+        #[allow(clippy::too_many_arguments)]
         async fn evaluate_with_channel_trust(
             &self,
             event: &nostr::Event,
@@ -723,25 +819,111 @@ mod inbound_author_gate {
             is_dm: bool,
             owner_cache: &OwnerCache,
             rest_client: &relay::RestClient,
+            refuse_reply: Option<&str>,
+            dm_member_count: Option<usize>,
         ) -> InboundAuthorGateDecision {
             let effective_author =
                 effective_prompt_author(event, self.relay_self.as_deref(), &self.agent_pubkey_hex);
-            let allowed = author_allowed(
+            let policy = author_policy(
                 respond_to,
                 allowlist,
                 &effective_author,
                 is_dm,
+                dm_member_count,
+                refuse_reply,
                 owner_cache,
                 rest_client,
             )
             .await;
             InboundAuthorGateDecision {
                 effective_author,
-                allowed,
+                allowed: policy.allowed,
                 is_dm,
+                refuse_message: if policy.refuse {
+                    refuse_reply.map(str::to_string)
+                } else {
+                    None
+                },
             }
         }
 
+        /// Apply the boundary and report a refusal as a first-class outcome
+        /// (0009), so the caller can answer the sender instead of dropping.
+        ///
+        /// Both production listeners call this exact boundary. Identity refresh
+        /// cannot be omitted independently of authorization; the raw-author
+        /// policy and relay identity are private to this module.
+        #[allow(clippy::too_many_arguments)]
+        pub(crate) async fn admit_listener_event(
+            &mut self,
+            buzz_event: relay::BuzzEvent,
+            respond_to: &RespondTo,
+            allowlist: &HashSet<String>,
+            owner_cache: &OwnerCache,
+            channel_info: &pool::ChannelInfoResolver,
+            rest_client: &relay::RestClient,
+            refuse_reply: Option<&str>,
+            dm_member_count: Option<usize>,
+        ) -> ListenerAuthorAdmission {
+            let decision = self
+                .evaluate_listener_event(
+                    &buzz_event,
+                    respond_to,
+                    allowlist,
+                    owner_cache,
+                    channel_info,
+                    rest_client,
+                    refuse_reply,
+                    dm_member_count,
+                )
+                .await;
+            if !decision.allowed {
+                // INFO, not debug: under owner-only fleets a dropped event is
+                // the whole story of "the agent never answered", and the
+                // default log filter hides debug. A refusal that is answered
+                // with the configured one-liner (0009) logs its own line, so
+                // the audit trail says which of the two happened.
+                if decision.refuse_message.is_some() {
+                    tracing::info!(
+                        channel_id = %buzz_event.channel_id,
+                        event_id = %buzz_event.event.id.to_hex(),
+                        raw_author = %buzz_event.event.pubkey.to_hex(),
+                        effective_author = %decision.effective_author,
+                        mode = %respond_to,
+                        is_dm = decision.is_dm,
+                        "inbound author gate — refusing event with the configured one-line reply"
+                    );
+                } else {
+                    tracing::info!(
+                        channel_id = %buzz_event.channel_id,
+                        raw_author = %buzz_event.event.pubkey.to_hex(),
+                        effective_author = %decision.effective_author,
+                        mode = %respond_to,
+                        is_dm = decision.is_dm,
+                        "inbound author gate — dropping event"
+                    );
+                }
+                return ListenerAuthorAdmission::Refused(RefusedListenerEvent {
+                    buzz_event,
+                    effective_author: decision.effective_author,
+                    is_dm: decision.is_dm,
+                    reply: decision.refuse_message,
+                });
+            }
+            ListenerAuthorAdmission::Authorized(AuthorizedListenerEvent {
+                buzz_event,
+                effective_author: decision.effective_author,
+                is_dm: decision.is_dm,
+            })
+        }
+
+        /// Setup-mode entry point: the pre-0009 boundary.
+        ///
+        /// It passes no refusal configuration, so setup mode keeps the 0003 DM
+        /// rule and the silent drop — it is a bootstrap conversation with the
+        /// desktop operator, not the deployed refusal contract. The normal
+        /// listener uses [`InboundAuthorGate::admit_listener_event`] with the
+        /// unit's configured values.
         pub(crate) async fn authorize_listener_event(
             &mut self,
             buzz_event: relay::BuzzEvent,
@@ -751,35 +933,24 @@ mod inbound_author_gate {
             channel_info: &pool::ChannelInfoResolver,
             rest_client: &relay::RestClient,
         ) -> Option<AuthorizedListenerEvent> {
-            let decision = self
-                .evaluate_listener_event(
-                    &buzz_event,
+            match self
+                .admit_listener_event(
+                    buzz_event,
                     respond_to,
                     allowlist,
                     owner_cache,
                     channel_info,
                     rest_client,
+                    None,
+                    None,
                 )
-                .await;
-            if !decision.allowed {
-                // INFO, not debug: under owner-only fleets a dropped event is
-                // the whole story of "the agent never answered", and the
-                // default log filter hides debug.
-                tracing::info!(
-                    channel_id = %buzz_event.channel_id,
-                    raw_author = %buzz_event.event.pubkey.to_hex(),
-                    effective_author = %decision.effective_author,
-                    mode = %respond_to,
-                    is_dm = decision.is_dm,
-                    "inbound author gate — dropping event"
-                );
-                return None;
+                .await
+            {
+                ListenerAuthorAdmission::Authorized(event) => Some(event),
+                // `refuse_reply` is `None` on this path, so a refusal can never
+                // carry a reply: the pre-0009 silent drop, already logged.
+                ListenerAuthorAdmission::Refused(_) => None,
             }
-            Some(AuthorizedListenerEvent {
-                buzz_event,
-                effective_author: decision.effective_author,
-                is_dm: decision.is_dm,
-            })
         }
 
         #[cfg(test)]
@@ -799,13 +970,18 @@ mod inbound_author_gate {
                 is_dm,
                 owner_cache,
                 rest_client,
+                // The pre-0009 shape: no refusal configuration.
+                None,
+                None,
             )
             .await
         }
     }
 }
 
-use inbound_author_gate::{AuthorizedListenerEvent, InboundAuthorGate};
+use inbound_author_gate::{
+    AuthorizedListenerEvent, InboundAuthorGate, ListenerAuthorAdmission, RefusedListenerEvent,
+};
 
 struct AuthorizedNormalListenerEvent(AuthorizedListenerEvent);
 
@@ -1008,6 +1184,12 @@ impl NormalListenerIngress {
 ///
 /// The event is consumed here, so the production loop cannot recover it except
 /// from the gate's private authorized capability.
+///
+/// `refuse_reply` is the unit's configured one-line refusal reply
+/// (`BUZZ_ACP_RESPOND_TO_REFUSE`) and `dm_member_count` the triggering
+/// channel's member count when known; together they decide 0009's strict DM
+/// gating (see [`inbound_author_gate::author_policy`]).
+#[allow(clippy::too_many_arguments)]
 async fn authorize_normal_listener_event(
     author_gate: &mut InboundAuthorGate,
     buzz_event: relay::BuzzEvent,
@@ -1016,17 +1198,94 @@ async fn authorize_normal_listener_event(
     owner_cache: &OwnerCache,
     channel_info: &pool::ChannelInfoResolver,
     rest_client: &relay::RestClient,
-) -> Option<AuthorizedListenerEvent> {
+    refuse_reply: Option<&str>,
+    dm_member_count: Option<usize>,
+) -> ListenerAuthorAdmission {
     author_gate
-        .authorize_listener_event(
+        .admit_listener_event(
             buzz_event,
             respond_to,
             allowlist,
             owner_cache,
             channel_info,
             rest_client,
+            refuse_reply,
+            dm_member_count,
         )
         .await
+}
+
+/// 0009: whether a refused event is owed the one-line refusal reply.
+///
+/// The refusal answers exactly the events the unit would otherwise have
+/// dispatched: a `matched` (mention-qualified) channel event, or any event in
+/// a confirmed 1:1 DM, where the mention requirement is waived (0004) and the
+/// DM itself is the address. A refused event that matches no rule stays
+/// silent, exactly as before 0009 — a refusal never introduces a reply the
+/// unit would not otherwise have sent.
+pub(crate) fn refusal_reply_earned(is_dm: bool, matched: bool) -> bool {
+    is_dm || matched
+}
+
+/// 0009: answer an author the gate refused with the operator's one line.
+///
+/// Channel events reply only when they are mention-qualified (`matched`, the
+/// same `filter::match_event` the dispatch path runs) and thread under the
+/// mentioning event with a NIP-10 `e` tag. A confirmed 1:1 DM needs no mention
+/// and gets a plain kind:9 in the DM channel instead. The reply is stamped
+/// strictly after the triggering event (0007 ordering rule, see
+/// [`relay::refusal_reply_created_at`]) and publishing is best-effort: a
+/// failure only logs.
+async fn answer_refused_event(
+    refused: RefusedListenerEvent,
+    rules: &[SubscriptionRule],
+    agent_pubkey_hex: &str,
+    relay: &HarnessRelay,
+) {
+    let RefusedListenerEvent {
+        buzz_event,
+        effective_author,
+        is_dm,
+        reply,
+    } = refused;
+    let Some(message) = reply else {
+        // Pre-0009 silent drop; the gate already logged it.
+        return;
+    };
+    // A DM already was answered by the gate as a confirmed 1:1 conversation, so
+    // there is no mention to match; every other event answers only if the
+    // dispatch path's own rules would have matched it.
+    let matched = !is_dm
+        && filter::match_event(
+            &buzz_event.event,
+            buzz_event.channel_id,
+            rules,
+            agent_pubkey_hex,
+        )
+        .await
+        .is_some();
+    if !refusal_reply_earned(is_dm, matched) {
+        tracing::debug!(
+            channel_id = %buzz_event.channel_id,
+            effective_author = %effective_author,
+            "refused event would not have been dispatched — no refusal reply"
+        );
+        return;
+    }
+    let triggering_created_at = buzz_event.event.created_at.as_secs();
+    let reply_to_event_id = if is_dm {
+        None
+    } else {
+        Some(buzz_event.event.id.to_hex())
+    };
+    relay
+        .post_refusal_reply(
+            buzz_event.channel_id,
+            &message,
+            reply_to_event_id.as_deref(),
+            triggering_created_at,
+        )
+        .await;
 }
 
 /// Refresh the relay signing identity, logging why delegated workflow
@@ -4098,7 +4357,14 @@ async fn run_harness(
                             // launched by the same human). Allowlist adds the
                             // explicit pubkey list on top, for external people;
                             // it never revokes same-owner team bots.
-                            let Some(authorized_event) = authorize_normal_listener_event(
+                            // 0009: the confirmed-1:1 member count is what
+                            // lets a refuse-configured unit police a DM; an
+                            // unknown count keeps the 0003 any-member rule.
+                            let dm_member_count = dm_member_counts
+                                .lock()
+                                .ok()
+                                .and_then(|counts| counts.get(&buzz_event.channel_id).copied());
+                            let authorized_event = match authorize_normal_listener_event(
                                 &mut author_gate_ctx,
                                 buzz_event,
                                 &config.respond_to,
@@ -4106,10 +4372,25 @@ async fn run_harness(
                                 &owner_cache,
                                 &ctx.channel_info,
                                 &ctx.rest_client,
+                                config.respond_to_refuse.as_deref(),
+                                dm_member_count,
                             )
                             .await
-                            else {
-                                continue;
+                            {
+                                ListenerAuthorAdmission::Authorized(event) => event,
+                                ListenerAuthorAdmission::Refused(refused) => {
+                                    // OPSBO-118: one line back instead of
+                                    // standing silent (no-op when the unit
+                                    // configured no refusal reply).
+                                    answer_refused_event(
+                                        refused,
+                                        &rules,
+                                        &pubkey_hex,
+                                        &relay,
+                                    )
+                                    .await;
+                                    continue;
+                                }
                             };
                             let Some(ingress) =
                                 AuthorizedNormalListenerEvent(authorized_event)
@@ -8113,11 +8394,19 @@ mod author_gate_tests {
         allowlist: HashSet<String>,
         cache_owner: bool,
         cache_sibling: bool,
+        /// 0009: the unit's configured one-line refusal reply, if any.
+        refuse_reply: Option<&'a str>,
+        /// 0009: the triggering channel's member count, if known.
+        dm_member_count: Option<usize>,
     }
 
+    /// `(effective author the gate resolved, authorized, configured refusal
+    /// reply)`. A refused event still names its author (the REFUSE outcome
+    /// carries the channel, event id and `created_at` too); the setup boundary
+    /// has no refused event to read, so its author stays `None`.
     async fn listener_boundary_scenario(
         scenario: ListenerBoundaryScenario<'_>,
-    ) -> (Option<String>, bool) {
+    ) -> (Option<String>, bool, Option<String>) {
         let ListenerBoundaryScenario {
             listener,
             relay_keys,
@@ -8129,6 +8418,8 @@ mod author_gate_tests {
             allowlist,
             cache_owner,
             cache_sibling,
+            refuse_reply,
+            dm_member_count,
         } = scenario;
         let relay_hex = relay_keys.public_key().to_hex();
         let agent = nostr::Keys::generate().public_key().to_hex();
@@ -8161,9 +8452,11 @@ mod author_gate_tests {
             channel_id,
             event: relay_signed_workflow_dispatch(relay_keys, workflow_owner, &agent),
         };
-        let authorized = match listener {
+        let mut refusal: Option<String> = None;
+        let mut refused_author: Option<String> = None;
+        let authorized: Option<AuthorizedListenerEvent> = match listener {
             ListenerBoundary::Normal => {
-                authorize_normal_listener_event(
+                match authorize_normal_listener_event(
                     &mut gate,
                     event,
                     &respond_to,
@@ -8171,8 +8464,18 @@ mod author_gate_tests {
                     &owner_cache,
                     &channel_info,
                     &rest_client,
+                    refuse_reply,
+                    dm_member_count,
                 )
                 .await
+                {
+                    ListenerAuthorAdmission::Authorized(event) => Some(event),
+                    ListenerAuthorAdmission::Refused(refused) => {
+                        refusal = refused.reply;
+                        refused_author = Some(refused.effective_author);
+                        None
+                    }
+                }
             }
             ListenerBoundary::Setup => {
                 setup_mode::authorize_setup_listener_event(
@@ -8187,10 +8490,12 @@ mod author_gate_tests {
                 .await
             }
         };
-        let result = authorized.map(|event| event.into_parts().1);
+        let allowed = authorized.is_some();
+        let result = authorized
+            .map(|event| event.into_parts().1)
+            .or(refused_author);
         server.abort();
-        let allowed = result.is_some();
-        (result, allowed)
+        (result, allowed, refusal)
     }
 
     #[derive(Clone, Copy, Debug)]
@@ -8206,6 +8511,231 @@ mod author_gate_tests {
                 Self::Setup => "setup",
             }
         }
+    }
+
+    // ── 0009: one-line refusal reply (OPSBO-118) ─────────────────────────────
+
+    /// The policy matrix behind 0009: a configured refusal reply opts into
+    /// strict gating for a *confirmed* 1:1 DM, while an admitted author is not
+    /// owed a line, and without the opt-in (or without a confirmed count) the
+    /// 0003 any-member rule is untouched. Mutation: make strictness depend on
+    /// the member count alone → RED on the refuse-unset rows.
+    #[tokio::test]
+    async fn refuse_reply_opts_into_strict_dm_gating_only() {
+        let cache = cache_with_sibling();
+        let rest = dummy_rest_client();
+        let refuse = Some("I only answer my owner.");
+        let rows: [(RespondTo, Option<usize>, Option<&str>, bool); 8] = [
+            // Opt-in + confirmed 1:1: the channel-facing mode decides.
+            (RespondTo::OwnerOnly, Some(2), refuse, false),
+            (RespondTo::Allowlist, Some(2), refuse, false),
+            (RespondTo::Anyone, Some(2), refuse, true),
+            // No opt-in: 0003 admits any relay member into a DM.
+            (RespondTo::OwnerOnly, Some(2), None, true),
+            (RespondTo::Allowlist, Some(2), None, true),
+            // No confirmed 1:1 member count: 0003 again.
+            (RespondTo::OwnerOnly, None, refuse, true),
+            (RespondTo::OwnerOnly, Some(3), refuse, true),
+            // Nobody stays absolute and never earns a reply.
+            (RespondTo::Nobody, Some(2), refuse, false),
+        ];
+        for (mode, count, refuse_reply, expected_allowed) in rows {
+            let policy = inbound_author_gate::test_author_policy(
+                &mode,
+                &HashSet::new(),
+                EXTERNAL,
+                true,
+                count,
+                refuse_reply,
+                &cache,
+                &rest,
+            )
+            .await;
+            assert_eq!(
+                policy.allowed, expected_allowed,
+                "mode={mode} count={count:?} refuse={refuse_reply:?}"
+            );
+            let expected_refuse =
+                !expected_allowed && refuse_reply.is_some() && !matches!(mode, RespondTo::Nobody);
+            assert_eq!(
+                policy.refuse, expected_refuse,
+                "the one-liner is owed exactly when refused with the var set \
+                 (mode={mode} count={count:?})"
+            );
+        }
+    }
+
+    /// An allowlisted author passes the strict DM gate: the opt-in applies the
+    /// channel-facing modes, it does not close the DM to everyone.
+    #[tokio::test]
+    async fn allowlisted_author_passes_the_strict_dm_gate() {
+        let cache = cache_with_sibling();
+        let rest = dummy_rest_client();
+        let allowlist = HashSet::from([EXTERNAL.to_string()]);
+        let policy = inbound_author_gate::test_author_policy(
+            &RespondTo::Allowlist,
+            &allowlist,
+            EXTERNAL,
+            true,
+            Some(2),
+            Some("I only answer my owner."),
+            &cache,
+            &rest,
+        )
+        .await;
+        assert!(policy.allowed, "an allowlisted author must fire a turn");
+        assert!(
+            !policy.refuse,
+            "an admitted author is not owed a refusal line"
+        );
+    }
+
+    /// The normal listener turns a refused event into the configured one-line
+    /// reply for both surfaces: a confirmed 1:1 DM and a channel mention. The
+    /// outcome carries the author (and, through the refused event, the channel,
+    /// the triggering event id and its `created_at`). Mutation: fall back to
+    /// the silent drop when the var is set → RED.
+    #[tokio::test]
+    async fn normal_listener_refusal_carries_the_configured_message() {
+        for channel_type in ["dm", "stream"] {
+            let relay_keys = nostr::Keys::generate();
+            let relay_hex = relay_keys.public_key().to_hex();
+            let stranger = nostr::Keys::generate().public_key().to_hex();
+            let (author, authorized, refusal) =
+                listener_boundary_scenario(ListenerBoundaryScenario {
+                    listener: ListenerBoundary::Normal,
+                    relay_keys: &relay_keys,
+                    workflow_owner: &stranger,
+                    responses: std::collections::VecDeque::from([Ok(
+                        serde_json::json!({ "self": relay_hex }),
+                    )]),
+                    event_generation: 0,
+                    channel_type,
+                    respond_to: RespondTo::OwnerOnly,
+                    allowlist: HashSet::new(),
+                    cache_owner: false,
+                    cache_sibling: false,
+                    refuse_reply: Some("Sorry — I only take requests from my owner."),
+                    dm_member_count: Some(2),
+                })
+                .await;
+            assert_eq!(
+                author.as_deref(),
+                Some(stranger.as_str()),
+                "{channel_type}: the outcome names the refused author"
+            );
+            assert!(!authorized, "{channel_type}: a stranger must be refused");
+            assert_eq!(
+                refusal.as_deref(),
+                Some("Sorry — I only take requests from my owner."),
+                "{channel_type}: the refusal must carry the configured line"
+            );
+        }
+    }
+
+    /// Without the var the normal boundary is exactly pre-0009: the same DM
+    /// stranger is admitted (0003) and no line is owed. Regression guard for
+    /// the 0003 any-member rule.
+    #[tokio::test]
+    async fn normal_listener_without_refuse_reply_is_unchanged() {
+        let relay_keys = nostr::Keys::generate();
+        let relay_hex = relay_keys.public_key().to_hex();
+        let stranger = nostr::Keys::generate().public_key().to_hex();
+        let (_, authorized, refusal) = listener_boundary_scenario(ListenerBoundaryScenario {
+            listener: ListenerBoundary::Normal,
+            relay_keys: &relay_keys,
+            workflow_owner: &stranger,
+            responses: std::collections::VecDeque::from([Ok(
+                serde_json::json!({ "self": relay_hex }),
+            )]),
+            event_generation: 0,
+            channel_type: "dm",
+            respond_to: RespondTo::OwnerOnly,
+            allowlist: HashSet::new(),
+            cache_owner: false,
+            cache_sibling: false,
+            refuse_reply: None,
+            dm_member_count: Some(2),
+        })
+        .await;
+        assert!(authorized, "0003 still admits a stranger into a DM");
+        assert_eq!(refusal, None, "no reply is owed without the refuse var");
+    }
+
+    /// Setup mode is deliberately outside the refusal contract: it passes no
+    /// refusal configuration, so it keeps the 0003 DM rule and drops a refusal
+    /// silently (no line is owed).
+    #[tokio::test]
+    async fn setup_listener_keeps_0003_and_stays_silent() {
+        let message = "Sorry — I only take requests from my owner.";
+
+        // A DM stranger is still admitted: the opt-in is not wired here.
+        let relay_keys = nostr::Keys::generate();
+        let relay_hex = relay_keys.public_key().to_hex();
+        let stranger = nostr::Keys::generate().public_key().to_hex();
+        let (_, authorized, refusal) = listener_boundary_scenario(ListenerBoundaryScenario {
+            listener: ListenerBoundary::Setup,
+            relay_keys: &relay_keys,
+            workflow_owner: &stranger,
+            responses: std::collections::VecDeque::from([Ok(
+                serde_json::json!({ "self": relay_hex }),
+            )]),
+            event_generation: 0,
+            channel_type: "dm",
+            respond_to: RespondTo::OwnerOnly,
+            allowlist: HashSet::new(),
+            cache_owner: false,
+            cache_sibling: false,
+            refuse_reply: Some(message),
+            dm_member_count: Some(2),
+        })
+        .await;
+        assert!(authorized, "setup mode keeps the 0003 DM rule");
+        assert_eq!(refusal, None, "setup mode owes no refusal line");
+
+        // A refused channel event is dropped silently.
+        let relay_keys = nostr::Keys::generate();
+        let relay_hex = relay_keys.public_key().to_hex();
+        let stranger = nostr::Keys::generate().public_key().to_hex();
+        let (_, authorized, refusal) = listener_boundary_scenario(ListenerBoundaryScenario {
+            listener: ListenerBoundary::Setup,
+            relay_keys: &relay_keys,
+            workflow_owner: &stranger,
+            responses: std::collections::VecDeque::from([Ok(
+                serde_json::json!({ "self": relay_hex }),
+            )]),
+            event_generation: 0,
+            channel_type: "stream",
+            respond_to: RespondTo::OwnerOnly,
+            allowlist: HashSet::new(),
+            cache_owner: false,
+            cache_sibling: false,
+            refuse_reply: Some(message),
+            dm_member_count: None,
+        })
+        .await;
+        assert!(!authorized, "setup mode still refuses the stranger");
+        assert_eq!(refusal, None, "setup mode keeps the silent drop");
+    }
+
+    /// 0009 answers exactly the events the unit would otherwise have
+    /// dispatched: a mention-qualified channel event, or any event in a
+    /// confirmed 1:1 DM. Mutation: hold DMs to the mention rule too, or answer
+    /// unmatched channel events → RED.
+    #[test]
+    fn refusal_reply_is_earned_by_a_mention_or_a_1to1_dm() {
+        assert!(
+            refusal_reply_earned(false, true),
+            "a mention-qualified channel event is answered"
+        );
+        assert!(
+            !refusal_reply_earned(false, false),
+            "a channel event that matches no rule stays silent"
+        );
+        assert!(
+            refusal_reply_earned(true, false),
+            "a confirmed 1:1 DM is addressed to the unit by construction"
+        );
     }
 
     /// Both production listener callables must attribute relay-signed workflow
@@ -8229,6 +8759,8 @@ mod author_gate_tests {
                 channel_type: "stream",
                 respond_to: RespondTo::OwnerOnly,
                 allowlist: HashSet::new(),
+                refuse_reply: None,
+                dm_member_count: None,
                 cache_owner: true,
                 cache_sibling: false,
             })
@@ -8259,6 +8791,8 @@ mod author_gate_tests {
                 channel_type: "stream",
                 respond_to: RespondTo::Nobody,
                 allowlist: HashSet::new(),
+                refuse_reply: None,
+                dm_member_count: None,
                 cache_owner: true,
                 cache_sibling: false,
             })
@@ -8303,6 +8837,8 @@ mod author_gate_tests {
                     channel_type: "dm",
                     respond_to: mode.clone(),
                     allowlist: HashSet::new(),
+                    refuse_reply: None,
+                    dm_member_count: None,
                     cache_owner: false,
                     cache_sibling: false,
                 })
@@ -8330,6 +8866,8 @@ mod author_gate_tests {
                 channel_type: "stream",
                 respond_to: RespondTo::Allowlist,
                 allowlist: HashSet::new(),
+                refuse_reply: None,
+                dm_member_count: None,
                 cache_owner: false,
                 cache_sibling: false,
             })
@@ -8367,6 +8905,8 @@ mod author_gate_tests {
                     channel_type: "dm",
                     respond_to: RespondTo::Anyone,
                     allowlist: HashSet::new(),
+                    refuse_reply: None,
+                    dm_member_count: None,
                     cache_owner,
                     cache_sibling,
                 })
@@ -8392,6 +8932,8 @@ mod author_gate_tests {
                 channel_type: "dm",
                 respond_to: RespondTo::Nobody,
                 allowlist: HashSet::new(),
+                refuse_reply: None,
+                dm_member_count: None,
                 cache_owner: true,
                 cache_sibling: false,
             })
@@ -8426,6 +8968,8 @@ mod author_gate_tests {
                 channel_type: "stream",
                 respond_to: RespondTo::OwnerOnly,
                 allowlist: HashSet::new(),
+                refuse_reply: None,
+                dm_member_count: None,
                 cache_owner: true,
                 cache_sibling: false,
             })
@@ -8498,6 +9042,8 @@ mod author_gate_tests {
                 &cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
 
@@ -8608,6 +9154,8 @@ mod author_gate_tests {
                 &cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
         assert_eq!(
@@ -8672,6 +9220,8 @@ mod author_gate_tests {
                 &owner_cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
         server.abort();
@@ -8733,6 +9283,8 @@ mod author_gate_tests {
                         &owner_cache,
                         &channel_info,
                         &rest_client,
+                        None,
+                        None,
                     )
                     .await;
                 assert_eq!(decision.allowed, identity.is_some());
@@ -8752,6 +9304,8 @@ mod author_gate_tests {
                     &owner_cache,
                     &channel_info,
                     &rest_client,
+                    None,
+                    None,
                 )
                 .await;
             assert!(decision.allowed);
@@ -8812,6 +9366,8 @@ mod author_gate_tests {
                 &owner_cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
         assert_eq!(gate.relay_identity_for_test(), Some(old_relay_hex.as_str()));
@@ -8828,6 +9384,8 @@ mod author_gate_tests {
                 &owner_cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
         assert_eq!(gate.relay_identity_for_test(), Some(new_relay_hex.as_str()));
@@ -8850,6 +9408,8 @@ mod author_gate_tests {
                 &owner_cache,
                 &channel_info,
                 &rest_client,
+                None,
+                None,
             )
             .await;
         assert!(!stale.allowed, "the rotated-away relay key must be evicted");
@@ -10197,6 +10757,7 @@ mod build_mcp_servers_tests {
             respond_to: config::RespondTo::Anyone,
             respond_to_allowlist: std::collections::HashSet::new(),
             allowed_respond_to: vec![],
+            respond_to_refuse: None,
             persona_env_vars: vec![],
             has_generated_codex_config: false,
             relay_observer: false,
@@ -11438,6 +11999,7 @@ mod error_outcome_emission_tests {
             respond_to: config::RespondTo::Anyone,
             respond_to_allowlist: HashSet::new(),
             allowed_respond_to: vec![],
+            respond_to_refuse: None,
             persona_env_vars: vec![],
             has_generated_codex_config: false,
             relay_observer: false,
