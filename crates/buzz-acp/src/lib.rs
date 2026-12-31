@@ -1146,6 +1146,7 @@ impl NormalListenerIngress {
         queue: &mut EventQueue,
         session_scope: scope::SessionScope,
         channel_is_dm: bool,
+        github_is_dm: bool,
     ) -> QueuedNormalListenerEvent {
         let Self {
             buzz_event,
@@ -1164,7 +1165,7 @@ impl NormalListenerIngress {
         let channel_id = buzz_event.channel_id;
         let trigger = queue::TurnTrigger {
             author_hex: effective_author.clone(),
-            is_dm: channel_is_dm,
+            is_dm: github_is_dm,
         };
         let accepted = queue.push(QueuedEvent {
             channel_id,
@@ -4487,7 +4488,17 @@ async fn run_harness(
                                 policy = %config.session_policy,
                                 "admitted event — resolved session scope"
                             );
-                            let queued = ingress.push(&mut queue, session_scope, channel_is_dm);
+                            // GitHub binding is DM-only: require a confirmed
+                            // 1:1 DM (member count == 2), not just any channel
+                            // whose type is "dm" (which includes group DMs and
+                            // unresolved metadata). Fail closed when unknown.
+                            let github_is_dm = channel_is_dm && dm_member_count == Some(2);
+                            let queued = ingress.push(
+                                &mut queue,
+                                session_scope,
+                                channel_is_dm,
+                                github_is_dm,
+                            );
                             // 👀 — immediate "seen" reaction, only if the event
                             // was actually queued (not dropped by DedupMode::Drop).
                             // Fire-and-forget: on rare fast-failure paths the
@@ -11433,7 +11444,7 @@ mod edit_native_steer_tests {
         };
         let scope = ingress.session_scope(scope::SessionPolicy::Channel, false);
         let mut queue = EventQueue::new(config::DedupMode::Queue);
-        let queued = ingress.push(&mut queue, scope, false);
+        let queued = ingress.push(&mut queue, scope, false, false);
         assert_eq!(queued.steer_event.edit, Some(resolved));
         assert_eq!(queued.reaction_target_id, original.id.to_hex());
     }
@@ -11482,7 +11493,7 @@ mod edit_native_steer_tests {
         let mut queue = EventQueue::new(config::DedupMode::Queue);
         let running = ingress(running_event, None);
         let scope = running.session_scope(scope::SessionPolicy::Channel, is_dm);
-        running.push(&mut queue, scope.clone(), is_dm);
+        running.push(&mut queue, scope.clone(), is_dm, is_dm);
         queue.flush_next().expect("running turn");
         assert!(queue.is_scope_in_flight(&scope));
         if let Some(prompt_is_dm) = prompt_is_dm {
@@ -11519,7 +11530,7 @@ mod edit_native_steer_tests {
         );
         let (ack_tx, _ack_rx) = mpsc::unbounded_channel();
         incoming_ingress
-            .push(&mut queue, scope.clone(), is_dm)
+            .push(&mut queue, scope.clone(), is_dm, is_dm)
             .steer_or_interrupt(
                 MultipleEventHandling::Steer,
                 None,
@@ -11727,7 +11738,7 @@ mod edit_native_steer_tests {
         let ctx = Arc::new(ctx);
         let mut pool = AgentPool::from_slots(vec![Some(agent)]);
         let mut queue = EventQueue::new(config::DedupMode::Queue);
-        running.push(&mut queue, scope.clone(), is_dm);
+        running.push(&mut queue, scope.clone(), is_dm, is_dm);
         let mut last_activity = tokio::time::Instant::now();
         let dispatched = dispatch_pending(&mut pool, &mut queue, &ctx, &mut last_activity, None);
         assert_eq!(dispatched.len(), 1, "the running turn is dispatched");
@@ -11760,7 +11771,7 @@ mod edit_native_steer_tests {
 
         let (ack_tx, _ack_rx) = mpsc::unbounded_channel();
         ingress(incoming)
-            .push(&mut queue, scope.clone(), is_dm)
+            .push(&mut queue, scope.clone(), is_dm, is_dm)
             .steer_or_interrupt(
                 MultipleEventHandling::Steer,
                 None,

@@ -193,7 +193,13 @@ pub async fn run(
             proxy_base.as_deref(),
             state.github.is_configured(),
         ) {
-            (Some(meta), Some(_), true) => state.github.git_handle(meta).await.map(|h| h.handle),
+            (Some(meta), Some(_), true) => tokio::select! {
+                biased;
+                _ = ct.cancelled() => {
+                    return Ok(CallToolResult::error(vec![ContentBlock::text("cancelled")]));
+                }
+                result = state.github.git_handle(meta) => result.map(|h| h.handle),
+            },
             (_, _, false) => Err(crate::github::BrokerError::NotConfigured),
             _ => Err(crate::github::BrokerError::NoTurnContext),
         };
@@ -1216,9 +1222,10 @@ fn shell_tokens(segment: &str) -> Vec<String> {
     tokens
 }
 
-/// Inspect `<dir>/.git/config` (handling gitdir worktree files). Returns
-/// `Some(true)` if a remote URL points at github.com, `Some(false)` if the
-/// config is readable and has no GitHub remote, `None` if unknown.
+/// Inspect `<dir>/.git/config` (handling gitdir worktree files) for remote
+/// URLs. Returns `Some(true)` if any `[remote ...]` url/pushurl points at
+/// github.com, `Some(false)` if remote URLs exist and none is GitHub, and
+/// `None` when no remote URL could be read (unknown → Optional).
 fn repo_uses_github(dir: &Path) -> Option<bool> {
     let dot_git = dir.join(".git");
     let git_dir = if dot_git.is_dir() {
@@ -1239,30 +1246,133 @@ fn repo_uses_github(dir: &Path) -> Option<bool> {
         return None;
     };
     let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
-    let uses_github = config.lines().any(|line| {
-        let lower = line.trim().to_ascii_lowercase();
-        (lower.starts_with("url") || lower.starts_with("pushurl"))
-            && lower.contains('=')
-            && lower.contains("github.com")
-    });
-    Some(uses_github)
+    let mut in_remote = false;
+    let mut found_url = false;
+    let mut uses_github = false;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            in_remote = trimmed.to_ascii_lowercase().starts_with("[remote ");
+            continue;
+        }
+        if !in_remote {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            let key = key.trim().to_ascii_lowercase();
+            if key == "url" || key == "pushurl" {
+                found_url = true;
+                if value.to_ascii_lowercase().contains("github.com") {
+                    uses_github = true;
+                }
+            }
+        }
+    }
+    if uses_github {
+        Some(true)
+    } else if found_url {
+        Some(false)
+    } else {
+        None
+    }
 }
 
-/// Classify whether a shell command needs GitHub authentication.
-pub fn detect_github_intent(command: &str, workdir: &Path) -> GithubIntent {
+fn token_command_base(token: &str) -> &str {
+    Path::new(token)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(token)
+}
+
+fn is_env_assignment(token: &str) -> bool {
+    match token.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty()
+                && name
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+                && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        None => false,
+    }
+}
+
+/// Find the git executable in a segment. Git must be in command position:
+/// first token, optionally preceded by VAR=value assignments or simple
+/// wrappers (env/command/sudo/exec/time/nohup/nice). This avoids treating
+/// `echo git push` or `rg git push` as git invocations.
+fn find_git_position(tokens: &[String]) -> Option<usize> {
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let base = token_command_base(&tokens[i]);
+        if base == "git" || base == "git.exe" {
+            return Some(i);
+        }
+        if is_env_assignment(&tokens[i]) {
+            i += 1;
+            continue;
+        }
+        if matches!(
+            base,
+            "env" | "command" | "sudo" | "exec" | "time" | "nohup" | "nice"
+        ) {
+            i += 1;
+            while i < tokens.len() && tokens[i].starts_with('-') {
+                // wrapper flags that take a separate value
+                if matches!(tokens[i].as_str(), "-u" | "-g" | "-C" | "-n" | "-p")
+                    && i + 1 < tokens.len()
+                {
+                    i += 1;
+                }
+                i += 1;
+            }
+            while i < tokens.len() && is_env_assignment(&tokens[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        return None;
+    }
+    None
+}
+
+fn git_subcommand_is_network(sub: &str, rest: &[String]) -> bool {
+    let sub_lower = sub.to_ascii_lowercase();
+    matches!(
+        sub_lower.as_str(),
+        "clone" | "fetch" | "pull" | "push" | "ls-remote"
+    ) || (sub_lower == "submodule" && rest.iter().any(|a| a.eq_ignore_ascii_case("update")))
+        || (sub_lower == "remote"
+            && rest
+                .iter()
+                .any(|a| a.eq_ignore_ascii_case("update") || a.eq_ignore_ascii_case("show")))
+        || (sub_lower == "archive"
+            && rest
+                .iter()
+                .any(|a| a == "--remote" || a.starts_with("--remote=")))
+}
+
+fn arg_mentions_github(arg: &str) -> bool {
+    let value = arg.strip_prefix("--remote=").unwrap_or(arg);
+    !value.starts_with('-') && value.to_ascii_lowercase().contains("github.com")
+}
+
+fn detect_github_intent_inner(command: &str, workdir: &Path, depth: usize) -> GithubIntent {
+    if depth > 3 {
+        return GithubIntent::None;
+    }
     let lower_command = command.to_ascii_lowercase();
     let mut current_dir = workdir.to_path_buf();
     let mut saw_unknown_network_git = false;
+    let mut wrapper_intent = GithubIntent::None;
 
     for segment in command_segments(command) {
         let tokens = shell_tokens(&segment);
         let Some(first) = tokens.first() else {
             continue;
         };
-        let first_base = Path::new(first)
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or(first.as_str());
+        let first_base = token_command_base(first);
         if first_base == "cd" || first_base == "pushd" {
             if let Some(arg) = tokens.get(1) {
                 if !arg.starts_with('-') && !arg.contains('$') && !arg.contains('`') {
@@ -1277,77 +1387,77 @@ pub fn detect_github_intent(command: &str, workdir: &Path) -> GithubIntent {
             continue;
         }
 
-        for (idx, token) in tokens.iter().enumerate() {
-            let base = Path::new(token)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(token.as_str());
-            if base != "git" && base != "git.exe" {
-                continue;
-            }
-            let args = &tokens[idx + 1..];
-            let mut gi = 0usize;
-            let mut dir_override: Option<PathBuf> = None;
-            while gi < args.len() {
-                let arg = &args[gi];
-                if arg == "-C" {
-                    if let Some(value) = args.get(gi + 1) {
-                        dir_override = Some(PathBuf::from(value));
-                        gi += 2;
-                        continue;
+        // Scan embedded payloads of `sh -c`/`bash -lc`/`eval` with a bounded
+        // recursion so wrapped git commands are still detected.
+        if matches!(first_base, "bash" | "sh" | "zsh" | "dash") {
+            if let Some(pos) = tokens.iter().skip(1).position(|a| a == "-c" || a == "-lc") {
+                if let Some(payload) = tokens.get(pos + 2) {
+                    match detect_github_intent_inner(payload, &current_dir, depth + 1) {
+                        GithubIntent::Required => return GithubIntent::Required,
+                        GithubIntent::Optional => wrapper_intent = GithubIntent::Optional,
+                        GithubIntent::None => {}
                     }
                 }
-                if matches!(
-                    arg.as_str(),
-                    "-c" | "--git-dir"
-                        | "--work-tree"
-                        | "--namespace"
-                        | "--config-env"
-                        | "--exec-path"
-                ) {
+            }
+            continue;
+        }
+        if first_base == "eval" {
+            let payload = tokens[1..].join(" ");
+            match detect_github_intent_inner(&payload, &current_dir, depth + 1) {
+                GithubIntent::Required => return GithubIntent::Required,
+                GithubIntent::Optional => wrapper_intent = GithubIntent::Optional,
+                GithubIntent::None => {}
+            }
+            continue;
+        }
+
+        let Some(idx) = find_git_position(&tokens) else {
+            continue;
+        };
+        let args = &tokens[idx + 1..];
+        let mut gi = 0usize;
+        let mut dir_override: Option<PathBuf> = None;
+        while gi < args.len() {
+            let arg = &args[gi];
+            if arg == "-C" {
+                if let Some(value) = args.get(gi + 1) {
+                    dir_override = Some(PathBuf::from(value));
                     gi += 2;
                     continue;
                 }
-                if arg.starts_with('-') {
-                    gi += 1;
-                    continue;
-                }
-                break;
             }
-            let Some(sub) = args.get(gi).map(String::as_str) else {
-                continue;
-            };
-            let rest = &args[gi + 1..];
-            let sub_lower = sub.to_ascii_lowercase();
-            let network = matches!(
-                sub_lower.as_str(),
-                "clone" | "fetch" | "pull" | "push" | "ls-remote"
-            ) || (sub_lower == "submodule"
-                && rest.iter().any(|a| a.eq_ignore_ascii_case("update")))
-                || (sub_lower == "remote"
-                    && rest.iter().any(|a| {
-                        a.eq_ignore_ascii_case("update") || a.eq_ignore_ascii_case("show")
-                    }))
-                || (sub_lower == "archive" && rest.iter().any(|a| a == "--remote"));
-            if !network {
+            if matches!(
+                arg.as_str(),
+                "-c" | "--git-dir" | "--work-tree" | "--namespace" | "--config-env" | "--exec-path"
+            ) {
+                gi += 2;
                 continue;
             }
-            if rest
-                .iter()
-                .any(|a| !a.starts_with('-') && a.to_ascii_lowercase().contains("github.com"))
-            {
-                return GithubIntent::Required;
+            if arg.starts_with('-') {
+                gi += 1;
+                continue;
             }
-            let repo_dir = match dir_override.as_ref() {
-                Some(p) if p.is_absolute() => p.clone(),
-                Some(p) => current_dir.join(p),
-                None => current_dir.clone(),
-            };
-            match repo_uses_github(&repo_dir) {
-                Some(true) => return GithubIntent::Required,
-                Some(false) => {}
-                None => saw_unknown_network_git = true,
-            }
+            break;
+        }
+        let Some(sub) = args.get(gi).map(String::as_str) else {
+            continue;
+        };
+        let rest = &args[gi + 1..];
+        if !git_subcommand_is_network(sub, rest) {
+            continue;
+        }
+        if rest.iter().any(|a| arg_mentions_github(a)) {
+            return GithubIntent::Required;
+        }
+        let repo_dir = match dir_override.as_ref() {
+            Some(p) if p.is_absolute() => p.clone(),
+            Some(p) => current_dir.join(p),
+            None => current_dir.clone(),
+        };
+        match repo_uses_github(&repo_dir) {
+            Some(true) => return GithubIntent::Required,
+            Some(false) => {}
+            None => saw_unknown_network_git = true,
         }
     }
 
@@ -1362,7 +1472,12 @@ pub fn detect_github_intent(command: &str, workdir: &Path) -> GithubIntent {
         }
         return GithubIntent::Optional;
     }
-    GithubIntent::None
+    wrapper_intent
+}
+
+/// Classify whether a shell command needs GitHub authentication.
+pub fn detect_github_intent(command: &str, workdir: &Path) -> GithubIntent {
+    detect_github_intent_inner(command, workdir, 0)
 }
 
 fn is_github_instead_of(key: &str, value: &str) -> bool {
@@ -1372,7 +1487,8 @@ fn is_github_instead_of(key: &str, value: &str) -> bool {
         && key.ends_with(".insteadof")
         && (value.starts_with("https://github.com")
             || value.starts_with("git@github.com")
-            || value.starts_with("ssh://git@github.com"))
+            || value.starts_with("ssh://git@github.com")
+            || value.starts_with("git://github.com"))
 }
 
 fn existing_git_config() -> Result<Vec<(String, String)>, String> {
@@ -1417,7 +1533,7 @@ pub fn merge_git_config_env(
         })
         .cloned()
         .collect();
-    if entries.len() + 3 > 1024 {
+    if entries.len() + 5 > 1024 {
         return Err("too many existing git config entries".into());
     }
     entries.push((
@@ -1425,6 +1541,11 @@ pub fn merge_git_config_env(
         "https://github.com/".into(),
     ));
     entries.push((format!("url.{proxy}.insteadOf"), "git@github.com:".into()));
+    entries.push((
+        format!("url.{proxy}.insteadOf"),
+        "ssh://git@github.com/".into(),
+    ));
+    entries.push((format!("url.{proxy}.insteadOf"), "git://github.com/".into()));
     entries.push((
         format!("http.{proxy}.extraHeader"),
         format!("Authorization: Bearer {handle}"),
@@ -2079,78 +2200,51 @@ mod github_shell_tests {
             ),
         ];
         let out = merge_git_config_env(&existing, proxy, "handle-123").expect("merge");
-        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "5".into()));
-        assert_eq!(
-            out[1],
-            (
-                "GIT_CONFIG_KEY_0".into(),
-                "credential.https://relay.invalid/git.helper".into()
-            )
-        );
-        assert_eq!(out[2], ("GIT_CONFIG_VALUE_0".into(), "nostr".into()));
-        assert_eq!(
-            out[3],
-            ("GIT_CONFIG_KEY_1".into(), "nostr.allow-from".into())
-        );
-        assert_eq!(
-            out[4],
-            ("GIT_CONFIG_VALUE_1".into(), "ws://relay.invalid".into())
-        );
-        assert_eq!(
-            out[5],
-            ("GIT_CONFIG_KEY_2".into(), format!("url.{proxy}.insteadOf"))
-        );
-        assert_eq!(
-            out[6],
-            ("GIT_CONFIG_VALUE_2".into(), "https://github.com/".into())
-        );
-        assert_eq!(
-            out[7],
-            ("GIT_CONFIG_KEY_3".into(), format!("url.{proxy}.insteadOf"))
-        );
-        assert_eq!(
-            out[8],
-            ("GIT_CONFIG_VALUE_3".into(), "git@github.com:".into())
-        );
-        assert_eq!(
-            out[9],
-            (
-                "GIT_CONFIG_KEY_4".into(),
-                format!("http.{proxy}.extraHeader")
-            )
-        );
-        assert_eq!(
-            out[10],
-            (
-                "GIT_CONFIG_VALUE_4".into(),
-                "Authorization: Bearer handle-123".into()
-            )
-        );
+        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "7".into()));
+        let pairs: Vec<(String, String)> = out[1..]
+            .chunks(2)
+            .map(|chunk| (chunk[0].1.clone(), chunk[1].1.clone()))
+            .collect();
+        assert!(pairs.contains(&(
+            "credential.https://relay.invalid/git.helper".into(),
+            "nostr".into()
+        )));
+        assert!(pairs.contains(&("nostr.allow-from".into(), "ws://relay.invalid".into())));
+        // Conflicting github insteadOf entries are replaced by exactly four rules.
+        let instead_count = pairs
+            .iter()
+            .filter(|(k, _)| *k == format!("url.{proxy}.insteadOf"))
+            .count();
+        assert_eq!(instead_count, 4);
+        for value in [
+            "https://github.com/",
+            "git@github.com:",
+            "ssh://git@github.com/",
+            "git://github.com/",
+        ] {
+            assert!(pairs.contains(&(format!("url.{proxy}.insteadOf"), value.into())));
+        }
+        assert!(pairs.contains(&(
+            format!("http.{proxy}.extraHeader"),
+            "Authorization: Bearer handle-123".into()
+        )));
+        assert_eq!(pairs.len(), 7);
     }
 
     #[test]
-    fn merge_git_config_env_without_existing_has_three_entries() {
+    fn merge_git_config_env_without_existing_has_five_entries() {
         let proxy = "http://broker/github/git/";
         let out = merge_git_config_env(&[], proxy, "h").expect("merge");
-        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "3".into()));
-        assert_eq!(
-            out[1],
-            ("GIT_CONFIG_KEY_0".into(), format!("url.{proxy}.insteadOf"))
-        );
-        assert_eq!(
-            out[5],
-            (
-                "GIT_CONFIG_KEY_2".into(),
-                format!("http.{proxy}.extraHeader")
-            )
-        );
-        assert_eq!(
-            out[6],
-            (
-                "GIT_CONFIG_VALUE_2".into(),
-                "Authorization: Bearer h".into()
-            )
-        );
+        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "5".into()));
+        let pairs: Vec<(String, String)> = out[1..]
+            .chunks(2)
+            .map(|chunk| (chunk[0].1.clone(), chunk[1].1.clone()))
+            .collect();
+        assert!(pairs.contains(&(
+            format!("http.{proxy}.extraHeader"),
+            "Authorization: Bearer h".into()
+        )));
+        assert_eq!(pairs.len(), 5);
     }
 
     #[test]
@@ -2172,6 +2266,13 @@ mod github_shell_tests {
         .unwrap();
         let empty = dir.path().join("empty");
         std::fs::create_dir_all(&empty).unwrap();
+        let submodule_repo = dir.path().join("submodule-repo");
+        std::fs::create_dir_all(submodule_repo.join(".git")).unwrap();
+        std::fs::write(
+            submodule_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://relay.invalid/git/repo\n[submodule \"dep\"]\n\turl = https://github.com/example/dep.git\n",
+        )
+        .unwrap();
         let base = dir.path();
 
         let cases: Vec<(String, PathBuf, GithubIntent)> = vec![
@@ -2227,11 +2328,59 @@ mod github_shell_tests {
                 GithubIntent::Required,
             ),
             ("git push".into(), relay_repo.clone(), GithubIntent::None),
+            (
+                "git push".into(),
+                submodule_repo.clone(),
+                GithubIntent::None,
+            ),
             ("git push".into(), empty.clone(), GithubIntent::Optional),
             ("git fetch".into(), empty.clone(), GithubIntent::Optional),
             (
                 "git ls-remote origin".into(),
                 github_repo.clone(),
+                GithubIntent::Required,
+            ),
+            // False positives: `git` must be in command position.
+            (
+                "echo git push".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            (
+                "rg git push".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            (
+                "buzz messages send --content git push".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            // Wrapped payloads are still detected.
+            (
+                "bash -c 'git push'".into(),
+                github_repo.clone(),
+                GithubIntent::Required,
+            ),
+            (
+                "sh -lc 'git clone https://github.com/TRADE-3/frontend'".into(),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                "eval 'git push'".into(),
+                github_repo.clone(),
+                GithubIntent::Required,
+            ),
+            // SSH and git:// GitHub URLs are detected (and rewritten).
+            (
+                "git clone ssh://git@github.com/TRADE-3/frontend.git".into(),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                "git clone git://github.com/TRADE-3/frontend.git".into(),
+                base.to_path_buf(),
                 GithubIntent::Required,
             ),
         ];
@@ -2359,7 +2508,7 @@ mod github_shell_tests {
         );
         let url = fake_broker(200, handle_body).await;
         let state = state_with_broker(dir.path(), &url);
-        let command = r#"true git clone https://github.com/TRADE-3/frontend; printf 'prompt=%s|secret=%s|' "$GIT_TERMINAL_PROMPT" "$GITHUB_BROKER_HMAC_SECRET"; env | grep -i '^GIT_CONFIG_VALUE_' | tr '\n' ';'"#;
+        let command = r#"command git clone --depth 1 https://github.com/TRADE-3/frontend fake-clone >/dev/null 2>&1; printf 'prompt=%s|secret=%s|' "$GIT_TERMINAL_PROMPT" "$GITHUB_BROKER_HMAC_SECRET"; env | grep -i '^GIT_CONFIG_VALUE_' | tr '\n' ';'"#;
         let r = run(
             &state,
             ShellParams {

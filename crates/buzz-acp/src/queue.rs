@@ -1064,6 +1064,8 @@ impl EventQueue {
             .retain(|s, _| s.channel_id() != channel_id);
         self.cancel_reasons
             .retain(|s, _| s.channel_id() != channel_id);
+        self.cancelled_triggers
+            .retain(|s, _| s.channel_id() != channel_id);
         // Preserve in_flight_scopes AND in_flight_deadlines: the in-flight
         // task will eventually complete (calling mark_complete) or the deadline
         // will expire (auto-cleaning the scope). Removing deadlines without
@@ -7714,5 +7716,21 @@ mod trigger_tests {
         let trigger = batch.trigger.expect("trigger");
         assert_eq!(trigger.author_hex, "a".repeat(64));
         assert!(trigger.is_dm);
+    }
+    #[test]
+    fn drain_channel_clears_staged_cancelled_trigger() {
+        let channel = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        q.push(queued(channel, "old", 100, Some(make_trigger("a", true))));
+        let batch = q.flush_next().expect("batch");
+        q.mark_complete(channel);
+        q.requeue_as_cancelled(batch, CancelReason::Steer);
+        assert!(q
+            .cancelled_triggers
+            .contains_key(&SessionScope::Conversation {
+                channel_id: channel
+            }));
+        q.drain_channel(channel);
+        assert!(q.cancelled_triggers.is_empty());
     }
 }

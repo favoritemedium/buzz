@@ -1065,16 +1065,16 @@ impl Config {
         // Parse GITHUB_BROKER_* early so a partial/invalid set fails closed at
         // startup. Zeroize the raw secret copy immediately afterwards.
         let mut broker_secret = args.github_broker_hmac_secret.take();
-        let github_broker = crate::broker::BrokerConfig::from_parts(
+        let broker_parsed = crate::broker::BrokerConfig::from_parts(
             args.github_broker_url.as_deref(),
             args.github_broker_bot_id.as_deref(),
             broker_secret.as_deref(),
-        )
-        .map_err(ConfigError::ConfigFile)?;
+        );
         if let Some(secret) = broker_secret.as_mut() {
             secret.replace_range(.., &"0".repeat(secret.len()));
             secret.clear();
         }
+        let github_broker = broker_parsed.map_err(ConfigError::ConfigFile)?;
 
         let system_prompt = if let Some(text) = args.system_prompt {
             Some(text)

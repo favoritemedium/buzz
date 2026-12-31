@@ -579,6 +579,17 @@ impl AcpClient {
         // over the harness-owned agent identity in native shells.
         cmd.env_remove("GIT_CONFIG_PARAMETERS");
         cmd.env_remove("NOSTR_PRIVATE_KEY");
+        // GitHub broker credentials go only to the MCP child via the
+        // session/new mcpServers[].env spec. The ACP agent process (and any
+        // shell it starts) must not inherit them: an agent that could read the
+        // bot HMAC secret could forge /v1/turns for any npub.
+        for name in [
+            "GITHUB_BROKER_URL",
+            "GITHUB_BROKER_BOT_ID",
+            "GITHUB_BROKER_HMAC_SECRET",
+        ] {
+            cmd.env_remove(name);
+        }
         if extra_env.iter().any(|(name, _)| name == "GIT_CONFIG_COUNT") {
             // Native shells inherit these overrides, while buzz-agent clears
             // them for MCP. Let both paths use the harness's agent identity.
@@ -2628,6 +2639,13 @@ async fn claude_cli_accepts_thinking_display(cmd: &tokio::process::Command) -> b
     };
     let mut version_cmd = tokio::process::Command::new(&executable);
     version_cmd.arg("--version");
+    for name in [
+        "GITHUB_BROKER_URL",
+        "GITHUB_BROKER_BOT_ID",
+        "GITHUB_BROKER_HMAC_SECRET",
+    ] {
+        version_cmd.env_remove(name);
+    }
     configure_version_probe(&mut version_cmd);
     let version = match version_cmd.spawn() {
         Ok(child) => claude_version_within(child, std::time::Duration::from_secs(5)).await,
@@ -5499,5 +5517,19 @@ sleep 1"#,
             msg.contains("sandbox_workspace_write"),
             "error must mention sandbox_workspace_write"
         );
+    }
+}
+
+#[cfg(test)]
+mod github_meta_tests {
+    use super::build_prompt_params;
+
+    #[test]
+    fn build_prompt_params_attaches_meta_buzz_only_when_present() {
+        let meta = serde_json::json!({"buzz": {"turn_id": "t1", "bot_id": "designer"}});
+        let params = build_prompt_params("ses_1", &["hello"], Some(&meta));
+        assert_eq!(params["_meta"]["buzz"]["turn_id"], "t1");
+        let without = build_prompt_params("ses_1", &["hello"], None);
+        assert!(without.get("_meta").is_none());
     }
 }

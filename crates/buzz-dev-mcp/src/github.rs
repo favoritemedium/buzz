@@ -134,18 +134,13 @@ fn broker_code(code: &str) -> BrokerError {
 
 fn valid_http_url(value: &str) -> bool {
     let trimmed = value.trim();
-    let rest = trimmed
-        .strip_prefix("https://")
-        .or_else(|| trimmed.strip_prefix("http://"));
-    let Some(rest) = rest else {
+    if trimmed.chars().any(char::is_whitespace) {
+        return false;
+    }
+    let Ok(parsed) = url::Url::parse(trimmed) else {
         return false;
     };
-    let host = rest.split('/').next().unwrap_or("");
-    !host.is_empty()
-        && !host.contains('@')
-        && !host.contains('?')
-        && !host.contains('#')
-        && !trimmed.chars().any(char::is_whitespace)
+    matches!(parsed.scheme(), "http" | "https") && parsed.host_str().is_some()
 }
 
 fn decode_hmac_secret(value: &str) -> Result<[u8; 32], String> {
@@ -166,11 +161,27 @@ fn decode_hmac_secret(value: &str) -> Result<[u8; 32], String> {
 }
 
 fn normalize_base_url(url: &str) -> Result<String, String> {
-    let trimmed = url.trim().trim_end_matches('/');
-    if !valid_http_url(trimmed) {
+    let trimmed = url.trim();
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|e| format!("GITHUB_BROKER_URL is not a valid URL: {e}"))?;
+    if !matches!(parsed.scheme(), "http" | "https") {
         return Err("GITHUB_BROKER_URL must be an http:// or https:// URL".into());
     }
-    Ok(trimmed.to_owned())
+    if parsed.host_str().is_none() {
+        return Err("GITHUB_BROKER_URL must include a host".into());
+    }
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err("GITHUB_BROKER_URL must not include credentials, query or fragment".into());
+    }
+    let mut normalized = parsed.to_string();
+    while normalized.ends_with('/') {
+        normalized.pop();
+    }
+    Ok(normalized)
 }
 
 impl GithubClient {
@@ -336,7 +347,7 @@ impl GithubClient {
             cfg.base_url.trim_end_matches('/'),
             path.trim_start_matches('/')
         );
-        let response = http
+        let mut response = http
             .post(&url)
             .header("Content-Type", "application/json")
             .header("X-Buzz-Bot", &cfg.bot_id)
@@ -350,15 +361,26 @@ impl GithubClient {
                 broker_code("broker_unavailable")
             })?;
         let status = response.status();
-        let bytes = response
-            .bytes()
-            .await
-            .map_err(|_| broker_code("broker_unavailable"))?;
-        if bytes.len() > MAX_RESPONSE_BYTES {
+        if response
+            .content_length()
+            .is_some_and(|len| len > MAX_RESPONSE_BYTES as u64)
+        {
             return Err(broker_code("broker_unavailable"));
         }
+        // Read with a hard cap instead of buffering an arbitrary response.
+        let mut bytes: Vec<u8> = Vec::new();
+        while let Some(chunk) = response
+            .chunk()
+            .await
+            .map_err(|_| broker_code("broker_unavailable"))?
+        {
+            if bytes.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+                return Err(broker_code("broker_unavailable"));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
         if status.is_success() {
-            return Ok(bytes.to_vec());
+            return Ok(bytes);
         }
         #[derive(Deserialize)]
         struct ErrorEnvelope {
@@ -661,6 +683,19 @@ mod tests {
             !GithubClient::from_parts(Some("ftp://broker"), Some("designer"), Some("bad"))
                 .is_configured()
         );
+        let good_secret = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
+        for bad in [
+            "http://:8080",
+            "http://broker:8080?x=1",
+            "http://broker:8080#frag",
+            "http://user:pw@broker:8080",
+        ] {
+            assert!(
+                !GithubClient::from_parts(Some(bad), Some("designer"), Some(&good_secret))
+                    .is_configured(),
+                "{bad} should be rejected"
+            );
+        }
         let secret = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
         let client =
             GithubClient::from_parts(Some("http://broker:8080/"), Some("designer"), Some(&secret));
