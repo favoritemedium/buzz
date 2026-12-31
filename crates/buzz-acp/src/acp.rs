@@ -1236,7 +1236,14 @@ impl AcpClient {
         .await
         .map_err(|_| AcpError::WriteTimeout(WRITE_TIMEOUT))?
         .map_err(AcpError::Io)?;
-        self.observe_with("acp_write", || value.clone());
+        // Observer frames publish to the relay/desktop feed; redact secret
+        // MCP env values (e.g. session/new mcpServers[].env) before emission.
+        let observed = {
+            let mut copy = value.clone();
+            crate::broker::redact_wire_value(&mut copy);
+            copy
+        };
+        self.observe_with("acp_write", || observed);
         Ok(())
     }
 
