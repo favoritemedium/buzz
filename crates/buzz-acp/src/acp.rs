@@ -920,7 +920,29 @@ impl AcpClient {
         idle_timeout: std::time::Duration,
         max_duration: std::time::Duration,
     ) -> Result<StopReason, AcpError> {
-        let params = build_prompt_params(session_id, prompt_blocks);
+        self.session_prompt_blocks_with_meta(
+            session_id,
+            prompt_blocks,
+            None,
+            idle_timeout,
+            max_duration,
+        )
+        .await
+    }
+
+    /// Like [`session_prompt_blocks_with_idle_timeout`](Self::session_prompt_blocks_with_idle_timeout),
+    /// but also attaches top-level `_meta` (e.g. `{"buzz": {...}}`) to
+    /// `session/prompt`. Used by the harness to pass the GitHub broker turn
+    /// identity to the agent without making it model-visible.
+    pub async fn session_prompt_blocks_with_meta(
+        &mut self,
+        session_id: &str,
+        prompt_blocks: &[&str],
+        meta: Option<&serde_json::Value>,
+        idle_timeout: std::time::Duration,
+        max_duration: std::time::Duration,
+    ) -> Result<StopReason, AcpError> {
+        let params = build_prompt_params(session_id, prompt_blocks, meta);
         let hard_deadline = tokio::time::Instant::now() + max_duration;
         self.current_hard_deadline = Some(hard_deadline);
 
@@ -941,7 +963,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "acp::wire", "→ {}", &wire_log_json(&msg));
         if let Err(e) = self.write_ndjson(&msg).await {
             self.last_prompt_id = None;
             self.current_hard_deadline = None;
@@ -1245,7 +1267,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "acp::wire", "→ {}", &wire_log_json(&msg));
 
         // Wrap write + read in a single timeout so a hung agent can't block forever.
         // We cannot use an async block that borrows `self` mutably across two awaits
@@ -1310,7 +1332,7 @@ impl AcpClient {
             "params": params,
         });
 
-        tracing::debug!(target: "acp::wire", "→ (notification) {}", &serde_json::to_string(&msg).unwrap_or_default());
+        tracing::debug!(target: "acp::wire", "→ (notification) {}", &wire_log_json(&msg));
         self.write_ndjson(&msg).await?;
         Ok(())
     }
@@ -1599,7 +1621,7 @@ impl AcpClient {
                             tracing::debug!(
                                 target: "acp::wire",
                                 "→ {}",
-                                serde_json::to_string(&msg).unwrap_or_default()
+                                wire_log_json(&msg)
                             );
                             match self.write_ndjson(&msg).await {
                                 Ok(()) => {
@@ -2199,16 +2221,33 @@ impl AcpClient {
     }
 }
 
-/// Build `session/prompt` params from one or more text content blocks.
-fn build_prompt_params(session_id: &str, prompt_blocks: &[&str]) -> serde_json::Value {
+/// Build `session/prompt` params from one or more text content blocks, with an
+/// optional top-level `_meta` object (e.g. `{"buzz": {...}}`).
+fn build_prompt_params(
+    session_id: &str,
+    prompt_blocks: &[&str],
+    meta: Option<&serde_json::Value>,
+) -> serde_json::Value {
     let blocks: Vec<serde_json::Value> = prompt_blocks
         .iter()
         .map(|text| serde_json::json!({ "type": "text", "text": text }))
         .collect();
-    serde_json::json!({
+    let mut params = serde_json::json!({
         "sessionId": session_id,
         "prompt": blocks,
-    })
+    });
+    if let Some(meta) = meta {
+        params["_meta"] = meta.clone();
+    }
+    params
+}
+
+/// Serialize an outbound ACP message for debug logging with secret env values
+/// redacted (e.g. `session/new` `mcpServers[].env`).
+fn wire_log_json(msg: &serde_json::Value) -> String {
+    let mut copy = msg.clone();
+    crate::broker::redact_wire_value(&mut copy);
+    serde_json::to_string(&copy).unwrap_or_default()
 }
 
 /// Build `_goose/unstable/session/steer` params from one or more text
@@ -2867,7 +2906,11 @@ mod tests {
         assert_eq!(gate("session-unknown", "buzz_other-snd-lookalike"), None);
         // An unarmed client (no identity entries registered) never gates.
         assert_eq!(
-            sender_identity_gate_denial(None, &tags, &request("session-unknown", &format!("{prefix}{tag}_send"))),
+            sender_identity_gate_denial(
+                None,
+                &tags,
+                &request("session-unknown", &format!("{prefix}{tag}_send"))
+            ),
             None
         );
     }
@@ -2936,6 +2979,7 @@ mod tests {
                 "/goal ship it",
                 "[Buzz event: @mention]\nContent: @Eva /goal ship it",
             ],
+            None,
         );
         let prompt = params["prompt"].as_array().unwrap();
         assert_eq!(prompt.len(), 2);

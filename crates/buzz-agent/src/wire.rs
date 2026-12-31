@@ -70,6 +70,11 @@ pub struct SessionNewParams {
 pub struct SessionPromptParams {
     pub session_id: String,
     pub prompt: Vec<ContentBlock>,
+    /// Harness-supplied per-turn metadata. `_meta.buzz` carries the GitHub
+    /// broker turn identity (turn_id/author/channel_id/is_dm/bot_id); it is
+    /// never model-visible and is forwarded to tool calls as `_meta.buzz`.
+    #[serde(default, rename = "_meta")]
+    pub meta: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -840,5 +845,41 @@ mod tests {
             send_checked(&tx, json!({ "ok": 2 })).await.is_err(),
             "send reports failure once the writer is gone"
         );
+    }
+}
+
+#[cfg(test)]
+mod meta_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn session_prompt_params_parses_meta_buzz() {
+        let raw = json!({
+            "sessionId": "ses_1",
+            "prompt": [],
+            "_meta": {
+                "buzz": {
+                    "turn_id": "t1",
+                    "author": "npub1x",
+                    "author_hex": "aa",
+                    "channel_id": "c1",
+                    "is_dm": true,
+                    "bot_id": "designer"
+                }
+            }
+        });
+        let params: SessionPromptParams = serde_json::from_value(raw).unwrap();
+        let buzz = params.meta.unwrap().get("buzz").cloned().unwrap();
+        assert_eq!(buzz["turn_id"], "t1");
+        assert_eq!(buzz["bot_id"], "designer");
+        assert_eq!(buzz["is_dm"], true);
+    }
+
+    #[test]
+    fn session_prompt_params_meta_is_optional() {
+        let raw = json!({"sessionId": "s", "prompt": []});
+        let params: SessionPromptParams = serde_json::from_value(raw).unwrap();
+        assert!(params.meta.is_none());
     }
 }

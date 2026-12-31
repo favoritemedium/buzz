@@ -346,6 +346,7 @@ impl McpRegistry {
         self: &Arc<Self>,
         hook_name: &str,
         input: &Value,
+        meta: Option<&Value>,
         timeout: Duration,
         allowed: &HookServers,
     ) -> Vec<(String, String)> {
@@ -371,6 +372,7 @@ impl McpRegistry {
         for (idx, server_name, qname) in targets {
             let reg = Arc::clone(self);
             let args = input.clone();
+            let turn_meta = meta.cloned();
             set.spawn(async move {
                 // Hooks are intentionally non-cancellable: they are
                 // already bounded by their own timeout and are fail-open.
@@ -387,6 +389,7 @@ impl McpRegistry {
                             text: MAX_HOOK_RESULT_BYTES,
                         },
                         &mut dummy_cancel,
+                        turn_meta.as_ref(),
                     ),
                 )
                 .await;
@@ -519,6 +522,7 @@ impl McpRegistry {
         arguments: &Value,
         budget: ResultBudget,
         cancel: &mut watch::Receiver<bool>,
+        meta: Option<&Value>,
     ) -> Result<ToolResult, AgentError> {
         let entry = self
             .by_qname
@@ -545,6 +549,7 @@ impl McpRegistry {
                     arguments,
                     budget,
                     cancel,
+                    meta,
                 )
                 .await;
         }
@@ -578,6 +583,7 @@ impl McpRegistry {
             arguments,
             budget,
             cancel,
+            meta,
         )
         .await
     }
@@ -593,11 +599,13 @@ impl McpRegistry {
         arguments: &Value,
         budget: ResultBudget,
         cancel: &mut watch::Receiver<bool>,
+        meta: Option<&Value>,
     ) -> Result<ToolResult, AgentError> {
         let arg_obj = validate_arg_shape(qname, arguments)?;
         let mut params = CallToolRequestParams::default();
         params.name = bare.to_owned().into();
         params.arguments = arg_obj;
+        Self::apply_turn_meta(&mut params, meta);
 
         use rmcp::model::{CallToolRequest, ClientRequest, ServerResult};
         use rmcp::service::PeerRequestOptions;
@@ -663,6 +671,17 @@ impl McpRegistry {
             content,
             is_error: res.is_error.unwrap_or(false),
         })
+    }
+
+    /// Attach the harness turn identity as top-level `_meta.buzz` on an outgoing
+    /// MCP tool call. Any pre-existing meta keys are preserved; the model's tool
+    /// arguments never participate in this (the identity is harness-only).
+    fn apply_turn_meta(params: &mut CallToolRequestParams, meta: Option<&Value>) {
+        if let Some(turn) = meta {
+            // rmcp 1.x: `meta: Option<Meta>`; no `meta_or_default()` helper.
+            let meta_map = params.meta.get_or_insert_with(Default::default);
+            meta_map.insert("buzz".to_owned(), turn.clone());
+        }
     }
 
     async fn maybe_restart(&self, server: &Server) -> Result<(), AgentError> {
@@ -1215,5 +1234,32 @@ mod content_tests {
         // CommandExt — but tokio wraps it; we verify by ensuring the call compiles and
         // the resulting spawn wouldn't OOM (build+flag-set is the full contract here).
         // The real protection is the cfg-gated production path in spawn_one().
+    }
+}
+
+#[cfg(test)]
+mod turn_meta_tests {
+    use super::*;
+    use rmcp::model::{CallToolRequestParams, Meta};
+    use serde_json::json;
+
+    #[test]
+    fn apply_turn_meta_sets_buzz_and_preserves_existing() {
+        let mut params = CallToolRequestParams::default();
+        let mut existing = Meta::new();
+        existing.insert("progressToken".into(), json!(7));
+        params.meta = Some(existing);
+        let turn = json!({"turn_id": "turn-1", "bot_id": "designer"});
+        McpRegistry::apply_turn_meta(&mut params, Some(&turn));
+        let meta = params.meta.as_ref().expect("meta set");
+        assert_eq!(meta.get("buzz"), Some(&turn));
+        assert_eq!(meta.get("progressToken"), Some(&json!(7)));
+    }
+
+    #[test]
+    fn apply_turn_meta_none_leaves_params_untouched() {
+        let mut params = CallToolRequestParams::default();
+        McpRegistry::apply_turn_meta(&mut params, None);
+        assert!(params.meta.is_none());
     }
 }

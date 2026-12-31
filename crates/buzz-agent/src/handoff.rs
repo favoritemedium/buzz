@@ -210,6 +210,7 @@ impl RunCtx<'_> {
             .call_hooks(
                 "_PostCompact",
                 &serde_json::json!({}),
+                self.turn_meta,
                 self.cfg.hook_timeout,
                 &self.cfg.hook_servers,
             )

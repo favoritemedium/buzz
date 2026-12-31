@@ -886,7 +886,10 @@ fn dm_member_counts_from_events(
 /// Member pubkeys of one channel from the newest kind 39002 member-list event
 /// in `events`. Lowercase `p` tags are members; duplicates collapse in order.
 /// `None` means the response carried no member list for the channel.
-fn channel_members_from_events(events: &serde_json::Value, channel_id: Uuid) -> Option<Vec<String>> {
+fn channel_members_from_events(
+    events: &serde_json::Value,
+    channel_id: Uuid,
+) -> Option<Vec<String>> {
     let arr = events.as_array()?;
     let mut newest: Option<(i64, Vec<String>)> = None;
     for ev in arr {
@@ -978,10 +981,13 @@ pub fn build_channel_join_notice(
 ) -> Result<Event, RelayError> {
     let h_tag = Tag::parse(["h", &channel_id.to_string()])
         .map_err(|e| RelayError::AuthFailed(e.to_string()))?;
-    let event = EventBuilder::new(Kind::Custom(KIND_STREAM_MESSAGE as u16), CHANNEL_JOIN_NOTICE)
-        .tags([h_tag])
-        .custom_created_at(Timestamp::from(created_at))
-        .sign_with_keys(keys)?;
+    let event = EventBuilder::new(
+        Kind::Custom(KIND_STREAM_MESSAGE as u16),
+        CHANNEL_JOIN_NOTICE,
+    )
+    .tags([h_tag])
+    .custom_created_at(Timestamp::from(created_at))
+    .sign_with_keys(keys)?;
     Ok(event)
 }
 
@@ -4753,8 +4759,7 @@ mod tests {
         let keys = Keys::generate();
         let channel = Uuid::new_v4();
         let stamped = 1_700_000_000;
-        let event =
-            build_channel_join_notice(&keys, channel, stamped).expect("build join notice");
+        let event = build_channel_join_notice(&keys, channel, stamped).expect("build join notice");
 
         assert_eq!(event.kind, Kind::Custom(KIND_STREAM_MESSAGE as u16));
         assert_eq!(event.pubkey, keys.public_key());
@@ -4909,8 +4914,9 @@ mod tests {
         // We are not a member → not our DM.
         assert_eq!(dm_peer_pubkey(&[peer.clone(), other.clone()], &us), None);
         // Group DM or incomplete list → no peer.
-        assert_eq!(dm_peer_pubkey(&[us.clone(), peer.clone(), other], &us), None);
-        assert_eq!(dm_peer_pubkey(&[us.clone()], &us), None);
+        let group_members = [us.clone(), peer.clone(), other];
+        assert_eq!(dm_peer_pubkey(&group_members, &us), None);
+        assert_eq!(dm_peer_pubkey(std::slice::from_ref(&us), &us), None);
         assert_eq!(dm_peer_pubkey(&[], &us), None);
     }
 

@@ -768,6 +768,15 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
         Ok(p) => p,
         Err(m) => return reject(&wire_tx, id, INVALID_PARAMS, &m).await,
     };
+    // Harness-observed turn identity (GitHub broker). Only an object under
+    // `_meta.buzz` is forwarded to tool calls; anything else is ignored, and
+    // no identity is ever derived from the prompt text or model input.
+    let turn_meta: Option<Value> = p
+        .meta
+        .as_ref()
+        .and_then(|m| m.get("buzz"))
+        .filter(|v| v.is_object())
+        .cloned();
     let (
         sid,
         mcp,
@@ -841,6 +850,7 @@ async fn run_prompt(app: Arc<App>, id: Value, params: Value, wire_tx: WireSender
         original_task: &mut original_task,
         handoff_count: &mut handoff_count,
         run_id,
+        turn_meta: turn_meta.as_ref(),
         last_request_input_tokens: &mut last_request_input_tokens,
         last_request_history_bytes: &mut last_request_history_bytes,
         turn_input_tokens: &mut turn_input_tokens,

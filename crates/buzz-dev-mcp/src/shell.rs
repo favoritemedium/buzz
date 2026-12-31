@@ -1,3 +1,4 @@
+use crate::github::TurnMeta;
 use crate::shim::Shim;
 use rmcp::model::{CallToolResult, ContentBlock};
 use rmcp::ErrorData;
@@ -34,10 +35,20 @@ pub struct SharedState {
     pub resolved_shell: Result<(PathBuf, String), String>,
     pub artifacts: Mutex<VecDeque<PathBuf>>,
     next_call_id: Mutex<u64>,
+    /// GitHub broker client (configured from `GITHUB_BROKER_*` at startup).
+    pub github: crate::github::GithubClient,
 }
 
 impl SharedState {
     pub fn new(cwd: PathBuf, shim: Shim) -> std::io::Result<Self> {
+        Self::new_with_github(cwd, shim, crate::github::GithubClient::from_env())
+    }
+
+    pub fn new_with_github(
+        cwd: PathBuf,
+        shim: Shim,
+        github: crate::github::GithubClient,
+    ) -> std::io::Result<Self> {
         let session_dir = tempfile::Builder::new()
             .prefix("buzz-dev-mcp-session-")
             .tempdir()?;
@@ -59,6 +70,7 @@ impl SharedState {
             resolved_shell,
             artifacts: Mutex::new(VecDeque::with_capacity(ARTIFACT_RING_SIZE)),
             next_call_id: Mutex::new(0),
+            github,
         })
     }
 
@@ -134,6 +146,7 @@ fn effective_timeout_ms(requested: Option<u64>) -> u64 {
 pub async fn run(
     state: &SharedState,
     p: ShellParams,
+    turn_meta: Option<TurnMeta>,
     ct: CancellationToken,
 ) -> Result<CallToolResult, ErrorData> {
     if p.command.len() > MAX_COMMAND_BYTES {
@@ -164,10 +177,88 @@ pub async fn run(
         Err(msg) => return Ok(CallToolResult::error(vec![ContentBlock::text(msg.clone())])),
     };
     let shell_arg = shell_flag(&bash);
+
+    // GitHub broker: detect whether this command needs GitHub auth, mint a
+    // turn-scoped handle (never written to disk or printed) and build the
+    // child env that routes github.com traffic through the broker proxy.
+    let intent = detect_github_intent(&p.command, &workdir);
+    let mut notes: Vec<String> = Vec::new();
+    let mut env_adds: Vec<(String, String)> = Vec::new();
+    let mut github_handle: Option<String> = None;
+    let mut strip_git_config_parameters = false;
+    if intent != GithubIntent::None {
+        let proxy_base = state.github.proxy_base();
+        let handle_result = match (
+            &turn_meta,
+            proxy_base.as_deref(),
+            state.github.is_configured(),
+        ) {
+            (Some(meta), Some(_), true) => state.github.git_handle(meta).await.map(|h| h.handle),
+            (_, _, false) => Err(crate::github::BrokerError::NotConfigured),
+            _ => Err(crate::github::BrokerError::NoTurnContext),
+        };
+        match handle_result {
+            Ok(handle) => {
+                if let Some(proxy_base) = proxy_base.as_deref() {
+                    match existing_git_config()
+                        .and_then(|existing| merge_git_config_env(&existing, proxy_base, &handle))
+                    {
+                        Ok(env_pairs) => {
+                            env_adds = env_pairs;
+                            github_handle = Some(handle);
+                            strip_git_config_parameters = true;
+                        }
+                        Err(err) => {
+                            if intent == GithubIntent::Required {
+                                return Ok(github_tool_error(&format!(
+                                    "GitHub authorization couldn't be prepared: {err}"
+                                )));
+                            }
+                            notes.push(
+                                "GitHub authorization not injected (local git config unreadable)"
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                if intent == GithubIntent::Required {
+                    return Ok(github_tool_error(&err.user_message()));
+                }
+                notes.push(format!(
+                    "GitHub authorization not injected: {}",
+                    err.user_message()
+                ));
+            }
+        }
+    }
+
     let mut cmd = Command::new(&bash);
     cmd.arg(shell_arg).arg(&p.command);
     cmd.current_dir(&workdir);
     cmd.env("PATH", &state.shim.path_env);
+    for (key, value) in &env_adds {
+        cmd.env(key, value);
+    }
+    if intent != GithubIntent::None {
+        cmd.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    if strip_git_config_parameters {
+        cmd.env_remove("GIT_CONFIG_PARAMETERS");
+    }
+    // Always scrub broker credentials and retired GitHub PAT vars from the
+    // child environment; the shell would otherwise inherit the MCP process env.
+    for key in [
+        "GITHUB_BROKER_HMAC_SECRET",
+        "GITHUB_BROKER_URL",
+        "GITHUB_BROKER_BOT_ID",
+        "GITHUB_TOKEN",
+        "GITHUB_BOT_LOGIN",
+        "GH_TOKEN",
+    ] {
+        cmd.env_remove(key);
+    }
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
@@ -210,7 +301,6 @@ pub async fn run(
     });
 
     let timeout_dur = Duration::from_millis(timeout_ms);
-    let mut notes: Vec<String> = Vec::new();
     let (status, timed_out) = tokio::select! {
         biased;
         _ = ct.cancelled() => {
@@ -273,22 +363,38 @@ pub async fn run(
         kill_group.kill_graceful().await;
     }
 
-    let stdout_cap = match tokio::time::timeout(Duration::from_secs(5), &mut stdout_handle).await {
-        Ok(Ok(cap)) => cap,
-        _ => {
-            stdout_handle.abort();
-            notes.push("stdout reader did not complete".into());
-            CapturedStream::default()
-        }
-    };
-    let stderr_cap = match tokio::time::timeout(Duration::from_secs(5), &mut stderr_handle).await {
-        Ok(Ok(cap)) => cap,
-        _ => {
-            stderr_handle.abort();
-            notes.push("stderr reader did not complete".into());
-            CapturedStream::default()
-        }
-    };
+    let mut stdout_cap =
+        match tokio::time::timeout(Duration::from_secs(5), &mut stdout_handle).await {
+            Ok(Ok(cap)) => cap,
+            _ => {
+                stdout_handle.abort();
+                notes.push("stdout reader did not complete".into());
+                CapturedStream::default()
+            }
+        };
+    let mut stderr_cap =
+        match tokio::time::timeout(Duration::from_secs(5), &mut stderr_handle).await {
+            Ok(Ok(cap)) => cap,
+            _ => {
+                stderr_handle.abort();
+                notes.push("stderr reader did not complete".into());
+                CapturedStream::default()
+            }
+        };
+
+    // Never let the minted git handle or the broker HMAC secret leave in the
+    // tool result or its artifact, even if a command printed its environment.
+    let mut redactions: Vec<String> = Vec::new();
+    if let Some(handle) = github_handle.as_ref() {
+        redactions.push(handle.clone());
+    }
+    if let Some(secret) = state.github.secret_base64() {
+        redactions.push(secret);
+    }
+    if !redactions.is_empty() {
+        redact_bytes(&mut stdout_cap.bytes, &redactions);
+        redact_bytes(&mut stderr_cap.bytes, &redactions);
+    }
 
     let duration_ms = started.elapsed().as_millis() as u64;
     let exit_code = status
@@ -977,6 +1083,383 @@ fn rotate_artifacts(state: &SharedState, new_path: PathBuf) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// GitHub broker: intent detection, git-config env merge, output redaction
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubIntent {
+    /// No GitHub authentication needed (local git, non-git, relay remotes).
+    None,
+    /// A network git command may touch GitHub but the target repo is unknown:
+    /// try to mint a handle, fall back to unauthenticated on failure.
+    Optional,
+    /// The command definitely touches github.com: fail closed if no handle.
+    Required,
+}
+
+fn github_tool_error(message: &str) -> CallToolResult {
+    CallToolResult::error(vec![ContentBlock::text(message.to_owned())])
+}
+
+/// Split a shell command into pipeline/list segments, respecting quotes and
+/// backslash escapes. Operators: `;`, `&&`, `||`, `|`, `&`, newline.
+fn command_segments(command: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = command.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            current.push(c);
+            if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                current.push(c);
+            }
+            '\\' => {
+                current.push(c);
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            }
+            ';' | '\n' => {
+                if !current.trim().is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            '&' => {
+                if chars.peek() == Some(&'&') {
+                    chars.next();
+                }
+                if !current.trim().is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            '|' => {
+                if chars.peek() == Some(&'|') {
+                    chars.next();
+                }
+                if !current.trim().is_empty() {
+                    segments.push(std::mem::take(&mut current));
+                } else {
+                    current.clear();
+                }
+            }
+            _ => current.push(c),
+        }
+    }
+    if !current.trim().is_empty() {
+        segments.push(current);
+    }
+    segments
+}
+
+fn shell_tokens(segment: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut has_token = false;
+    let mut chars = segment.chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' && q == '"' {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+            } else {
+                current.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                has_token = true;
+            }
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                }
+                has_token = true;
+            }
+            c if c.is_whitespace() => {
+                if has_token || !current.is_empty() {
+                    tokens.push(std::mem::take(&mut current));
+                    has_token = false;
+                }
+            }
+            _ => {
+                current.push(c);
+                has_token = true;
+            }
+        }
+    }
+    if has_token || !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
+/// Inspect `<dir>/.git/config` (handling gitdir worktree files). Returns
+/// `Some(true)` if a remote URL points at github.com, `Some(false)` if the
+/// config is readable and has no GitHub remote, `None` if unknown.
+fn repo_uses_github(dir: &Path) -> Option<bool> {
+    let dot_git = dir.join(".git");
+    let git_dir = if dot_git.is_dir() {
+        dot_git
+    } else if dot_git.is_file() {
+        let content = std::fs::read_to_string(&dot_git).ok()?;
+        let raw = content
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            path
+        } else {
+            dir.join(path)
+        }
+    } else {
+        return None;
+    };
+    let config = std::fs::read_to_string(git_dir.join("config")).ok()?;
+    let uses_github = config.lines().any(|line| {
+        let lower = line.trim().to_ascii_lowercase();
+        (lower.starts_with("url") || lower.starts_with("pushurl"))
+            && lower.contains('=')
+            && lower.contains("github.com")
+    });
+    Some(uses_github)
+}
+
+/// Classify whether a shell command needs GitHub authentication.
+pub fn detect_github_intent(command: &str, workdir: &Path) -> GithubIntent {
+    let lower_command = command.to_ascii_lowercase();
+    let mut current_dir = workdir.to_path_buf();
+    let mut saw_unknown_network_git = false;
+
+    for segment in command_segments(command) {
+        let tokens = shell_tokens(&segment);
+        let Some(first) = tokens.first() else {
+            continue;
+        };
+        let first_base = Path::new(first)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or(first.as_str());
+        if first_base == "cd" || first_base == "pushd" {
+            if let Some(arg) = tokens.get(1) {
+                if !arg.starts_with('-') && !arg.contains('$') && !arg.contains('`') {
+                    let candidate = PathBuf::from(arg);
+                    current_dir = if candidate.is_absolute() {
+                        candidate
+                    } else {
+                        current_dir.join(candidate)
+                    };
+                }
+            }
+            continue;
+        }
+
+        for (idx, token) in tokens.iter().enumerate() {
+            let base = Path::new(token)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(token.as_str());
+            if base != "git" && base != "git.exe" {
+                continue;
+            }
+            let args = &tokens[idx + 1..];
+            let mut gi = 0usize;
+            let mut dir_override: Option<PathBuf> = None;
+            while gi < args.len() {
+                let arg = &args[gi];
+                if arg == "-C" {
+                    if let Some(value) = args.get(gi + 1) {
+                        dir_override = Some(PathBuf::from(value));
+                        gi += 2;
+                        continue;
+                    }
+                }
+                if matches!(
+                    arg.as_str(),
+                    "-c" | "--git-dir"
+                        | "--work-tree"
+                        | "--namespace"
+                        | "--config-env"
+                        | "--exec-path"
+                ) {
+                    gi += 2;
+                    continue;
+                }
+                if arg.starts_with('-') {
+                    gi += 1;
+                    continue;
+                }
+                break;
+            }
+            let Some(sub) = args.get(gi).map(String::as_str) else {
+                continue;
+            };
+            let rest = &args[gi + 1..];
+            let sub_lower = sub.to_ascii_lowercase();
+            let network = matches!(
+                sub_lower.as_str(),
+                "clone" | "fetch" | "pull" | "push" | "ls-remote"
+            ) || (sub_lower == "submodule"
+                && rest.iter().any(|a| a.eq_ignore_ascii_case("update")))
+                || (sub_lower == "remote"
+                    && rest.iter().any(|a| {
+                        a.eq_ignore_ascii_case("update") || a.eq_ignore_ascii_case("show")
+                    }))
+                || (sub_lower == "archive" && rest.iter().any(|a| a == "--remote"));
+            if !network {
+                continue;
+            }
+            if rest
+                .iter()
+                .any(|a| !a.starts_with('-') && a.to_ascii_lowercase().contains("github.com"))
+            {
+                return GithubIntent::Required;
+            }
+            let repo_dir = match dir_override.as_ref() {
+                Some(p) if p.is_absolute() => p.clone(),
+                Some(p) => current_dir.join(p),
+                None => current_dir.clone(),
+            };
+            match repo_uses_github(&repo_dir) {
+                Some(true) => return GithubIntent::Required,
+                Some(false) => {}
+                None => saw_unknown_network_git = true,
+            }
+        }
+    }
+
+    if saw_unknown_network_git {
+        // Fallback safety: a github.com URL anywhere plus a network git
+        // subcommand token still requires auth even if parsing was ambiguous.
+        let has_net_sub = lower_command
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+            .any(|token| matches!(token, "clone" | "fetch" | "pull" | "push" | "ls-remote"));
+        if lower_command.contains("github.com") && has_net_sub {
+            return GithubIntent::Required;
+        }
+        return GithubIntent::Optional;
+    }
+    GithubIntent::None
+}
+
+fn is_github_instead_of(key: &str, value: &str) -> bool {
+    let key = key.to_ascii_lowercase();
+    let value = value.trim().to_ascii_lowercase();
+    key.starts_with("url.")
+        && key.ends_with(".insteadof")
+        && (value.starts_with("https://github.com")
+            || value.starts_with("git@github.com")
+            || value.starts_with("ssh://git@github.com"))
+}
+
+fn existing_git_config() -> Result<Vec<(String, String)>, String> {
+    let count = match std::env::var("GIT_CONFIG_COUNT") {
+        Ok(v) if !v.trim().is_empty() => v
+            .trim()
+            .parse::<usize>()
+            .map_err(|_| "GIT_CONFIG_COUNT is not a number".to_owned())?,
+        _ => 0,
+    };
+    if count > 1024 {
+        return Err("GIT_CONFIG_COUNT exceeds 1024 entries".into());
+    }
+    let mut entries = Vec::with_capacity(count);
+    for i in 0..count {
+        let key = std::env::var(format!("GIT_CONFIG_KEY_{i}"))
+            .map_err(|_| format!("GIT_CONFIG_KEY_{i} is missing or non-UTF-8"))?;
+        let value = std::env::var(format!("GIT_CONFIG_VALUE_{i}"))
+            .map_err(|_| format!("GIT_CONFIG_VALUE_{i} is missing or non-UTF-8"))?;
+        entries.push((key, value));
+    }
+    Ok(entries)
+}
+
+/// Merge GitHub proxy config into an existing `GIT_CONFIG_*` list, preserving
+/// every non-GitHub entry (notably the relay git helper and signing config).
+pub fn merge_git_config_env(
+    existing: &[(String, String)],
+    proxy_base: &str,
+    handle: &str,
+) -> Result<Vec<(String, String)>, String> {
+    let proxy = if proxy_base.ends_with('/') {
+        proxy_base.to_owned()
+    } else {
+        format!("{proxy_base}/")
+    };
+    let extra_header_key = format!("http.{proxy}.extraHeader").to_ascii_lowercase();
+    let mut entries: Vec<(String, String)> = existing
+        .iter()
+        .filter(|(key, value)| {
+            !is_github_instead_of(key, value) && key.to_ascii_lowercase() != extra_header_key
+        })
+        .cloned()
+        .collect();
+    if entries.len() + 3 > 1024 {
+        return Err("too many existing git config entries".into());
+    }
+    entries.push((
+        format!("url.{proxy}.insteadOf"),
+        "https://github.com/".into(),
+    ));
+    entries.push((format!("url.{proxy}.insteadOf"), "git@github.com:".into()));
+    entries.push((
+        format!("http.{proxy}.extraHeader"),
+        format!("Authorization: Bearer {handle}"),
+    ));
+    let mut out = Vec::with_capacity(1 + entries.len() * 2);
+    out.push(("GIT_CONFIG_COUNT".into(), entries.len().to_string()));
+    for (i, (key, value)) in entries.into_iter().enumerate() {
+        out.push((format!("GIT_CONFIG_KEY_{i}"), key));
+        out.push((format!("GIT_CONFIG_VALUE_{i}"), value));
+    }
+    Ok(out)
+}
+
+fn redact_bytes(bytes: &mut Vec<u8>, needles: &[String]) {
+    const REPLACEMENT: &[u8] = b"[REDACTED]";
+    for needle in needles {
+        if needle.is_empty() {
+            continue;
+        }
+        let pattern = needle.as_bytes();
+        let mut out = Vec::with_capacity(bytes.len());
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i..].starts_with(pattern) {
+                out.extend_from_slice(REPLACEMENT);
+                i += pattern.len();
+            } else {
+                out.push(bytes[i]);
+                i += 1;
+            }
+        }
+        *bytes = out;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1020,6 +1503,7 @@ mod tests {
                 // runner can take more than 5 s. `timeout_fires` covers timeouts.
                 timeout_ms: None,
             },
+            None,
             CancellationToken::new(),
         )
         .await
@@ -1046,6 +1530,7 @@ mod tests {
                 workdir: None,
                 timeout_ms: Some(150),
             },
+            None,
             CancellationToken::new(),
         )
         .await
@@ -1068,6 +1553,7 @@ mod tests {
                 workdir: Some(sub.display().to_string()),
                 timeout_ms: None,
             },
+            None,
             CancellationToken::new(),
         )
         .await
@@ -1506,5 +1992,394 @@ mod windows_resolver_tests {
             found.is_none(),
             "alias-only PATH must return None, not the WSL launcher"
         );
+    }
+}
+
+#[cfg(test)]
+mod github_shell_tests {
+    use super::*;
+    use crate::github::GithubClient;
+    use base64::Engine as _;
+    use tempfile::tempdir;
+
+    fn body(r: CallToolResult) -> serde_json::Value {
+        let text = match r.content.first().and_then(|c| c.as_text()) {
+            Some(t) => t.text.clone(),
+            None => panic!("no text content"),
+        };
+        serde_json::from_str(&text).expect("json")
+    }
+
+    fn test_meta() -> TurnMeta {
+        TurnMeta {
+            turn_id: "turn-1".into(),
+            bot_id: "designer".into(),
+            is_dm: true,
+            author: Some("npub1example".into()),
+        }
+    }
+
+    fn state_with_broker(cwd: &Path, url: &str) -> SharedState {
+        let shim = Shim::install().expect("shim install");
+        let secret = base64::engine::general_purpose::STANDARD.encode([7u8; 32]);
+        let client = GithubClient::from_parts(Some(url), Some("designer"), Some(&secret));
+        SharedState::new_with_github(cwd.to_path_buf(), shim, client).expect("state new")
+    }
+
+    async fn fake_broker(status: u16, body: &'static str) -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake broker");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut buf = vec![0u8; 8192];
+                    let _ = stream.read(&mut buf).await;
+                    let reason = match status {
+                        200 => "OK",
+                        204 => "No Content",
+                        409 => "Conflict",
+                        _ => "Error",
+                    };
+                    let response = if body.is_empty() {
+                        format!("HTTP/1.1 {status} {reason}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    } else {
+                        format!(
+                            "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        format!("http://{addr}")
+    }
+
+    #[test]
+    fn merge_git_config_env_preserves_relay_entries_and_filters_github() {
+        let proxy = "http://github-broker:8080/github/git/";
+        let existing = vec![
+            (
+                "credential.https://relay.invalid/git.helper".to_string(),
+                "nostr".to_string(),
+            ),
+            (
+                "url.https://github.com/.insteadOf".to_string(),
+                "git@github.com:".to_string(),
+            ),
+            (
+                "nostr.allow-from".to_string(),
+                "ws://relay.invalid".to_string(),
+            ),
+        ];
+        let out = merge_git_config_env(&existing, proxy, "handle-123").expect("merge");
+        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "5".into()));
+        assert_eq!(
+            out[1],
+            (
+                "GIT_CONFIG_KEY_0".into(),
+                "credential.https://relay.invalid/git.helper".into()
+            )
+        );
+        assert_eq!(out[2], ("GIT_CONFIG_VALUE_0".into(), "nostr".into()));
+        assert_eq!(
+            out[3],
+            ("GIT_CONFIG_KEY_1".into(), "nostr.allow-from".into())
+        );
+        assert_eq!(
+            out[4],
+            ("GIT_CONFIG_VALUE_1".into(), "ws://relay.invalid".into())
+        );
+        assert_eq!(
+            out[5],
+            ("GIT_CONFIG_KEY_2".into(), format!("url.{proxy}.insteadOf"))
+        );
+        assert_eq!(
+            out[6],
+            ("GIT_CONFIG_VALUE_2".into(), "https://github.com/".into())
+        );
+        assert_eq!(
+            out[7],
+            ("GIT_CONFIG_KEY_3".into(), format!("url.{proxy}.insteadOf"))
+        );
+        assert_eq!(
+            out[8],
+            ("GIT_CONFIG_VALUE_3".into(), "git@github.com:".into())
+        );
+        assert_eq!(
+            out[9],
+            (
+                "GIT_CONFIG_KEY_4".into(),
+                format!("http.{proxy}.extraHeader")
+            )
+        );
+        assert_eq!(
+            out[10],
+            (
+                "GIT_CONFIG_VALUE_4".into(),
+                "Authorization: Bearer handle-123".into()
+            )
+        );
+    }
+
+    #[test]
+    fn merge_git_config_env_without_existing_has_three_entries() {
+        let proxy = "http://broker/github/git/";
+        let out = merge_git_config_env(&[], proxy, "h").expect("merge");
+        assert_eq!(out[0], ("GIT_CONFIG_COUNT".into(), "3".into()));
+        assert_eq!(
+            out[1],
+            ("GIT_CONFIG_KEY_0".into(), format!("url.{proxy}.insteadOf"))
+        );
+        assert_eq!(
+            out[5],
+            (
+                "GIT_CONFIG_KEY_2".into(),
+                format!("http.{proxy}.extraHeader")
+            )
+        );
+        assert_eq!(
+            out[6],
+            (
+                "GIT_CONFIG_VALUE_2".into(),
+                "Authorization: Bearer h".into()
+            )
+        );
+    }
+
+    #[test]
+    fn detect_github_intent_table() {
+        let dir = tempdir().expect("tempdir");
+        let github_repo = dir.path().join("gh-repo");
+        std::fs::create_dir_all(github_repo.join(".git")).unwrap();
+        std::fs::write(
+            github_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://github.com/TRADE-3/frontend.git\n",
+        )
+        .unwrap();
+        let relay_repo = dir.path().join("relay-repo");
+        std::fs::create_dir_all(relay_repo.join(".git")).unwrap();
+        std::fs::write(
+            relay_repo.join(".git/config"),
+            "[remote \"origin\"]\n\turl = https://relay.invalid/git/repo\n",
+        )
+        .unwrap();
+        let empty = dir.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        let base = dir.path();
+
+        let cases: Vec<(String, PathBuf, GithubIntent)> = vec![
+            ("git status".into(), github_repo.clone(), GithubIntent::None),
+            (
+                "git log --oneline".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            (
+                "git commit -m x".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            (
+                "echo github.com".into(),
+                base.to_path_buf(),
+                GithubIntent::None,
+            ),
+            (
+                "curl https://github.com".into(),
+                base.to_path_buf(),
+                GithubIntent::None,
+            ),
+            (
+                "git remote add origin https://github.com/TRADE-3/frontend".into(),
+                github_repo.clone(),
+                GithubIntent::None,
+            ),
+            (
+                "git clone https://github.com/TRADE-3/frontend".into(),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                "git clone git@github.com:TRADE-3/frontend.git".into(),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                format!("git -C {} push", github_repo.display()),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                format!("cd {} && git push", github_repo.display()),
+                base.to_path_buf(),
+                GithubIntent::Required,
+            ),
+            (
+                "git push".into(),
+                github_repo.clone(),
+                GithubIntent::Required,
+            ),
+            ("git push".into(), relay_repo.clone(), GithubIntent::None),
+            ("git push".into(), empty.clone(), GithubIntent::Optional),
+            ("git fetch".into(), empty.clone(), GithubIntent::Optional),
+            (
+                "git ls-remote origin".into(),
+                github_repo.clone(),
+                GithubIntent::Required,
+            ),
+        ];
+        for (command, workdir, expected) in cases {
+            assert_eq!(
+                detect_github_intent(&command, &workdir),
+                expected,
+                "command={command:?} workdir={}",
+                workdir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn redact_bytes_replaces_all_occurrences() {
+        let mut bytes = b"token abc123 and abc123 end".to_vec();
+        redact_bytes(&mut bytes, &["abc123".into()]);
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "token [REDACTED] and [REDACTED] end"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_command_without_meta_fails_closed_before_spawn() {
+        let dir = tempdir().expect("tempdir");
+        let state = state_with_broker(dir.path(), "http://127.0.0.1:1");
+        let sentinel = dir.path().join("sentinel");
+        let r = run(
+            &state,
+            ShellParams {
+                command: format!(
+                    "touch {}; git clone https://github.com/TRADE-3/frontend",
+                    sentinel.display()
+                ),
+                workdir: None,
+                timeout_ms: None,
+            },
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call");
+        assert_eq!(r.is_error, Some(true));
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert!(
+            text.contains("can't tell who this GitHub action is for"),
+            "{text}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "command must not run when auth is required"
+        );
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_command_unbound_returns_bind_hint() {
+        let dir = tempdir().expect("tempdir");
+        let url = fake_broker(
+            409,
+            r#"{"error":"not_bound","message":"No GitHub account is bound."}"#,
+        )
+        .await;
+        let state = state_with_broker(dir.path(), &url);
+        let sentinel = dir.path().join("sentinel");
+        let r = run(
+            &state,
+            ShellParams {
+                command: format!(
+                    "touch {}; git clone https://github.com/TRADE-3/frontend",
+                    sentinel.display()
+                ),
+                workdir: None,
+                timeout_ms: None,
+            },
+            Some(test_meta()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call");
+        assert_eq!(r.is_error, Some(true));
+        let text = r.content[0].as_text().unwrap().text.clone();
+        assert!(text.contains("DM me `bind github`"), "{text}");
+        assert!(!sentinel.exists(), "command must not run unauthenticated");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn optional_unbound_command_still_runs_with_note() {
+        let dir = tempdir().expect("tempdir");
+        let url = fake_broker(
+            409,
+            r#"{"error":"not_bound","message":"No GitHub account is bound."}"#,
+        )
+        .await;
+        let state = state_with_broker(dir.path(), &url);
+        let sentinel = dir.path().join("sentinel");
+        let r = run(
+            &state,
+            ShellParams {
+                command: format!("git push; touch {}", sentinel.display()),
+                workdir: None,
+                timeout_ms: None,
+            },
+            Some(test_meta()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call");
+        assert_ne!(r.is_error, Some(true));
+        let v = body(r);
+        assert!(sentinel.exists());
+        let notes = v["notes"].to_string();
+        assert!(notes.contains("GitHub isn't connected for you"), "{notes}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn required_bound_injects_proxy_env_and_redacts_handle() {
+        let dir = tempdir().expect("tempdir");
+        let handle = "handle-1234567890abcdef1234567890";
+        let handle_body: &'static str = Box::leak(
+            format!(
+                r#"{{"handle":"{handle}","proxy_base":"https://public.example/github/git/","expires_in":600}}"#
+            )
+            .into_boxed_str(),
+        );
+        let url = fake_broker(200, handle_body).await;
+        let state = state_with_broker(dir.path(), &url);
+        let command = r#"true git clone https://github.com/TRADE-3/frontend; printf 'prompt=%s|secret=%s|' "$GIT_TERMINAL_PROMPT" "$GITHUB_BROKER_HMAC_SECRET"; env | grep -i '^GIT_CONFIG_VALUE_' | tr '\n' ';'"#;
+        let r = run(
+            &state,
+            ShellParams {
+                command: command.into(),
+                workdir: None,
+                timeout_ms: None,
+            },
+            Some(test_meta()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("call");
+        assert_ne!(r.is_error, Some(true));
+        let v = body(r);
+        assert_eq!(v["exit_code"], 0, "{v}");
+        let stdout = v["stdout"].as_str().unwrap_or("");
+        assert!(stdout.contains("prompt=0"), "{stdout}");
+        assert!(stdout.contains("Bearer [REDACTED]"), "{stdout}");
+        assert!(stdout.contains("secret=|"), "{stdout}");
+        assert!(!stdout.contains(handle), "handle leaked: {stdout}");
+        assert!(v["stdout_artifact"].is_null());
     }
 }
