@@ -96,6 +96,16 @@ const IN_FLIGHT_DEADLINE_BUFFER_SECS: u64 = 100;
 /// Default in-flight deadline: default max_turn (7200s) + 100s buffer.
 const DEFAULT_IN_FLIGHT_DEADLINE_SECS: u64 = 7300;
 
+/// Harness-observed origin of a turn: the author whose event triggered
+/// admission (hex pubkey; may be a verified workflow owner) and the channel's
+/// admission-time DM classification (fail-closed `true` when metadata is
+/// unresolved, matching the inbound author gate).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TurnTrigger {
+    pub author_hex: String,
+    pub is_dm: bool,
+}
+
 /// An event waiting in the queue.
 #[derive(Debug, Clone)]
 pub struct QueuedEvent {
@@ -113,6 +123,10 @@ pub struct QueuedEvent {
     /// admission. `None` for ordinary events and for edits whose original
     /// could not be fetched (routing then falls back to the edit target id).
     pub edit: Option<ResolvedEdit>,
+    /// Admission-time trigger metadata carried through flush/requeue so the
+    /// GitHub broker turn (and `_meta.buzz`) attributes the turn to the author
+    /// who triggered admission, not the last message in the batch.
+    pub trigger: Option<TurnTrigger>,
 }
 
 impl QueuedEvent {
@@ -279,6 +293,11 @@ pub struct FlushBatch {
     /// [`Steer`](CancelReason::Steer) framing if a merge somehow lacks a reason
     /// (see [`MergeFraming::for_reason`]).
     pub cancel_reason: Option<CancelReason>,
+    /// Trigger metadata of this turn: the earliest admitted event after the
+    /// stable `created_at` sort, or the cancelled-only fallback's first staged
+    /// cancel trigger. `None` for synthetic/test batches without admission
+    /// metadata (no broker registration, no `_meta.buzz`).
+    pub trigger: Option<TurnTrigger>,
 }
 
 /// Per-channel event queue with per-channel in-flight enforcement.
@@ -348,6 +367,10 @@ pub struct EventQueue {
     /// Set by `requeue_as_cancelled`, consumed by `flush_next` to set
     /// `FlushBatch::cancel_reason`. Keyed by scope, cleared on flush.
     cancel_reasons: HashMap<SessionScope, CancelReason>,
+    /// Trigger metadata of cancelled batches whose events await the
+    /// cancelled-only fallback flush (no new event arrived). Keyed by scope;
+    /// the first trigger staged for a scope wins, cleared on flush.
+    cancelled_triggers: HashMap<SessionScope, TurnTrigger>,
     /// Events withheld from `queues` while a goose-native steer is in flight
     /// for that event. Invisible to `flush_next` / `has_flushable_work` /
     /// `drain` (the events have been moved out of `queues`), so the queue's
@@ -383,6 +406,7 @@ impl EventQueue {
             dedup_mode,
             cancelled_batches: HashMap::new(),
             cancel_reasons: HashMap::new(),
+            cancelled_triggers: HashMap::new(),
             withheld_native_steer: HashMap::new(),
             in_flight_deadline: Duration::from_secs(DEFAULT_IN_FLIGHT_DEADLINE_SECS),
         }
@@ -563,6 +587,7 @@ impl EventQueue {
                 // No new events to merge — re-dispatch the original batch.
                 let cancelled = self.cancelled_batches.remove(&scope).unwrap_or_default();
                 let cancel_reason = self.cancel_reasons.remove(&scope);
+                let trigger = self.cancelled_triggers.remove(&scope);
                 self.in_flight_scopes.insert(scope.clone());
                 self.in_flight_deadlines
                     .insert(scope.clone(), now + self.in_flight_deadline);
@@ -575,6 +600,7 @@ impl EventQueue {
                     events: cancelled,
                     cancelled_events: vec![],
                     cancel_reason,
+                    trigger,
                 });
             }
         };
@@ -583,15 +609,19 @@ impl EventQueue {
         // Drain up to MAX_BATCH_EVENTS; leave any remainder in the queue.
         let queue = self.queues.entry(scope.clone()).or_default();
         let drain_count = MAX_BATCH_EVENTS.min(queue.len());
-        let mut events: Vec<BatchEvent> = queue
-            .drain(..drain_count)
-            .map(QueuedEvent::into_batch_event)
-            .collect();
+        let mut drained: Vec<QueuedEvent> = queue.drain(..drain_count).collect();
         // Relay replay delivers stored events newest-first (`ORDER BY
         // created_at DESC`), but batch consumers — `format_prompt` scope and
         // reply-anchor selection — require the LAST event to be the newest.
         // Stable sort: same-second events keep delivery order.
-        events.sort_by_key(|be| be.event.created_at);
+        drained.sort_by_key(|qe| qe.event.created_at);
+        // Trigger = the earliest admitted event after the same sort. A batch
+        // with no admission metadata (synthetic/test events) yields None.
+        let trigger = drained.iter().find_map(|qe| qe.trigger.clone());
+        let events: Vec<BatchEvent> = drained
+            .into_iter()
+            .map(QueuedEvent::into_batch_event)
+            .collect();
 
         // Remove the queue entry if now empty.
         if self.queues.get(&scope).is_some_and(|q| q.is_empty()) {
@@ -613,6 +643,9 @@ impl EventQueue {
         } else {
             self.cancel_reasons.remove(&scope)
         };
+        // New events own the new turn; drop any trigger staged for the old
+        // cancelled batch so it cannot leak into a later cancelled-only flush.
+        self.cancelled_triggers.remove(&scope);
 
         Some(FlushBatch {
             channel_id,
@@ -620,6 +653,7 @@ impl EventQueue {
             events,
             cancelled_events,
             cancel_reason,
+            trigger,
         })
     }
 
@@ -738,8 +772,10 @@ impl EventQueue {
         );
 
         let queue = self.queues.entry(scope.clone()).or_default();
-        // Push to front in reverse order so original order is preserved.
-        for be in batch.events.into_iter().rev() {
+        // Push to front in reverse order so original order is preserved. The
+        // batch trigger rides on the original first event (last pushed front).
+        let mut trigger = batch.trigger;
+        for (idx, be) in batch.events.into_iter().enumerate().rev() {
             queue.push_front(QueuedEvent {
                 channel_id,
                 scope: scope.clone(),
@@ -747,6 +783,7 @@ impl EventQueue {
                 prompt_tag: be.prompt_tag,
                 received_at: be.received_at, // preserve original timestamp (#46)
                 edit: be.edit,
+                trigger: if idx == 0 { trigger.take() } else { None },
             });
         }
         // Enforce per-scope cap: trim oldest (back) events if requeue pushed
@@ -803,8 +840,10 @@ impl EventQueue {
         }
 
         let queue = self.queues.entry(scope.clone()).or_default();
-        // Push to front in reverse order so original order is preserved.
-        for be in batch.events.into_iter().rev() {
+        // Push to front in reverse order so original order is preserved. The
+        // batch trigger rides on the original first event (last pushed front).
+        let mut trigger = batch.trigger;
+        for (idx, be) in batch.events.into_iter().enumerate().rev() {
             queue.push_front(QueuedEvent {
                 channel_id,
                 scope: scope.clone(),
@@ -812,6 +851,7 @@ impl EventQueue {
                 prompt_tag: be.prompt_tag,
                 received_at: be.received_at,
                 edit: be.edit,
+                trigger: if idx == 0 { trigger.take() } else { None },
             });
         }
         // Enforce per-scope cap: trim newest (back) events if over limit.
@@ -840,6 +880,13 @@ impl EventQueue {
     /// `flush_next()`. No retry throttle, no backoff.
     pub fn requeue_as_cancelled(&mut self, batch: FlushBatch, reason: CancelReason) {
         let scope = batch.scope.clone();
+        if let Some(trigger) = batch.trigger {
+            // First staged trigger wins: a double-cancel re-dispatches the
+            // original request under its original trigger author.
+            self.cancelled_triggers
+                .entry(scope.clone())
+                .or_insert(trigger);
+        }
         let entry = self.cancelled_batches.entry(scope.clone()).or_default();
         // Preserve any already-cancelled events from a prior cancel (double-cancel).
         entry.extend(batch.cancelled_events);
@@ -2761,6 +2808,8 @@ mod tests {
             event: make_event(content),
             received_at: Instant::now(),
             prompt_tag: "test".into(),
+
+            trigger: None,
         }
     }
 
@@ -2773,6 +2822,8 @@ mod tests {
             event: make_event(content),
             received_at: Instant::now() - age,
             prompt_tag: "test".into(),
+
+            trigger: None,
         }
     }
 
@@ -2795,6 +2846,8 @@ mod tests {
             event,
             received_at: Instant::now(),
             prompt_tag: "test".into(),
+
+            trigger: None,
         }
     }
 
@@ -2823,6 +2876,8 @@ mod tests {
             event: make_event(content),
             received_at: Instant::now(),
             prompt_tag: "test".into(),
+
+            trigger: None,
         }
     }
 
@@ -3137,6 +3192,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -3180,6 +3237,8 @@ mod tests {
                 received_at: Instant::now(),
             }],
             cancel_reason: reason,
+
+            trigger: None,
         }
     }
 
@@ -3328,6 +3387,8 @@ mod tests {
                 received_at: Instant::now(),
             }],
             cancel_reason: Some(CancelReason::Steer),
+
+            trigger: None,
         };
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
         assert!(prompt.contains("<new-message-arrived-while-you-were-working count=\"2\">"));
@@ -3381,6 +3442,8 @@ mod tests {
                 received_at: Instant::now(),
             }],
             cancel_reason: Some(CancelReason::Steer),
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -3564,6 +3627,8 @@ mod tests {
             ],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -3594,6 +3659,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -3619,6 +3686,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let core = "[Agent Memory — core]\nbe helpful";
         let prompt = format_prompt(
@@ -3653,6 +3722,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let prompt = format_prompt(
             &batch,
@@ -3685,6 +3756,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let core = "[Agent Memory — core]\nbe helpful";
         let prompt = format_prompt(
@@ -3714,6 +3787,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // format_prompt no longer accepts or emits base_prompt/system_prompt.
@@ -3740,6 +3815,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let core = "[Agent Memory — core]\nremember this";
@@ -3803,6 +3880,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let canvas = "[Channel Canvas]\ncanvas content";
         let core = "[Agent Memory — core]\nremember this";
@@ -3858,6 +3937,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(
@@ -3898,6 +3979,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let ctx = ConversationContext::Thread {
@@ -4126,6 +4209,8 @@ mod tests {
             event: make_event("old-msg"),
             received_at: old_time,
             prompt_tag: "test".into(),
+
+            trigger: None,
         });
 
         let batch = q.flush_next().expect("flush");
@@ -4165,6 +4250,8 @@ mod tests {
                 received_at: Instant::now(),
             }],
             cancel_reason: Some(CancelReason::Interrupt),
+
+            trigger: None,
         };
         // Simulate the flushed-then-held state: scope is in-flight.
         q.push(make_queued(ch, "placeholder"));
@@ -4491,6 +4578,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "engineering".into(),
@@ -4530,6 +4619,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -4588,6 +4679,8 @@ mod tests {
                         }],
                         cancelled_events: vec![],
                         cancel_reason: None,
+
+                        trigger: None,
                     };
                     let ci = PromptChannelInfo {
                         name: "test".into(),
@@ -4671,6 +4764,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -4699,6 +4794,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let mut ctx = ConversationContext::Thread {
             messages: vec![
@@ -4832,6 +4929,8 @@ mod tests {
             ],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let mixed_prompt = format_prompt(
             &mixed_batch,
@@ -4857,6 +4956,8 @@ mod tests {
             ],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let same_thread_prompt = format_prompt(
             &same_thread_batch,
@@ -4887,6 +4988,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -4945,6 +5048,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ctx = ConversationContext::Thread {
             messages: vec![ContextMessage {
@@ -5148,6 +5253,8 @@ mod tests {
             events,
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let args = FormatPromptArgs {
             profile_lookup: Some(&lookup),
@@ -5219,6 +5326,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -5291,6 +5400,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let trigger_only_prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -5326,6 +5437,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -5378,6 +5491,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -5422,6 +5537,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -5448,6 +5565,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -5473,6 +5592,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -5904,6 +6025,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // No profile lookup → sender treated as human → human-facing thread
@@ -5948,6 +6071,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -5986,6 +6111,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // Top-level human message (no lookup → human): the reply opens a new
@@ -6017,6 +6144,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let ci = PromptChannelInfo {
             name: "DM".into(),
@@ -6063,6 +6192,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // Human-facing (no lookup) deep reply: anchor to the thread ROOT to
@@ -6101,6 +6232,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
@@ -6146,6 +6279,8 @@ mod tests {
             ],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // Scope derives from the last (threaded) event; human-facing → anchor
@@ -6186,6 +6321,8 @@ mod tests {
             ],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // Last event is top-level and human-facing → opens a new thread
@@ -6215,6 +6352,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         }
     }
 
@@ -6519,6 +6658,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let prompt = format_prompt(
             &batch,
@@ -6550,6 +6691,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let prompt = format_prompt(
             &batch,
@@ -6580,6 +6723,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let prompt = format_prompt(&batch, &FormatPromptArgs::default()).join("\n\n");
         assert!(
@@ -6810,6 +6955,8 @@ mod tests {
             event: edit_event(target),
             received_at: Instant::now(),
             prompt_tag: "@mention".into(),
+
+            trigger: None,
         }
     }
 
@@ -6826,6 +6973,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         }
     }
 
@@ -7235,6 +7384,8 @@ mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         }
     }
 
@@ -7462,5 +7613,106 @@ mod tests {
             !prompt.contains("Description:"),
             "unresolved metadata must not render a Description field; got: {prompt}"
         );
+    }
+}
+
+#[cfg(test)]
+mod trigger_tests {
+    use super::*;
+    use nostr::{EventBuilder, Keys, Kind, Timestamp};
+    use std::time::Instant;
+
+    fn make_trigger(author: &str, is_dm: bool) -> TurnTrigger {
+        TurnTrigger {
+            author_hex: author.repeat(64 / author.len().max(1)),
+            is_dm,
+        }
+    }
+
+    fn queued(
+        channel_id: Uuid,
+        content: &str,
+        created_at_secs: u64,
+        trigger: Option<TurnTrigger>,
+    ) -> QueuedEvent {
+        let keys = Keys::generate();
+        let event = EventBuilder::new(Kind::Custom(9), content)
+            .custom_created_at(Timestamp::from(created_at_secs))
+            .tags([])
+            .sign_with_keys(&keys)
+            .unwrap();
+        QueuedEvent {
+            channel_id,
+            scope: SessionScope::Conversation { channel_id },
+            event,
+            received_at: Instant::now(),
+            prompt_tag: "test".into(),
+            edit: None,
+            trigger,
+        }
+    }
+
+    #[test]
+    fn flush_uses_earliest_created_at_trigger_not_last() {
+        let channel = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        // Push the newer event first so delivery order differs from created_at.
+        assert!(q.push(queued(
+            channel,
+            "newer",
+            200,
+            Some(make_trigger("b", false))
+        )));
+        assert!(q.push(queued(channel, "older", 100, Some(make_trigger("a", true)))));
+        let batch = q.flush_next().expect("batch");
+        let trigger = batch.trigger.expect("trigger");
+        assert_eq!(trigger.author_hex, "a".repeat(64));
+        assert!(trigger.is_dm);
+        // Last event in the sorted batch is still the newer one.
+        assert_eq!(batch.events.last().unwrap().event.content, "newer");
+    }
+
+    #[test]
+    fn requeue_preserves_trigger_on_the_original_first_event() {
+        let channel = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        q.push(queued(channel, "one", 100, Some(make_trigger("a", false))));
+        q.push(queued(channel, "two", 200, Some(make_trigger("b", false))));
+        let batch = q.flush_next().expect("batch");
+        q.mark_complete(channel);
+        assert!(q.requeue(batch).is_none());
+        q.retry_after.clear();
+        let batch = q.flush_next().expect("re-flushed batch");
+        assert_eq!(batch.trigger.expect("trigger").author_hex, "a".repeat(64));
+    }
+
+    #[test]
+    fn requeue_as_cancelled_plus_new_event_uses_new_trigger() {
+        let channel = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        q.push(queued(channel, "old", 100, Some(make_trigger("a", true))));
+        let batch = q.flush_next().expect("batch");
+        q.mark_complete(channel);
+        q.requeue_as_cancelled(batch, CancelReason::Steer);
+        q.push(queued(channel, "new", 200, Some(make_trigger("b", false))));
+        let batch = q.flush_next().expect("merged batch");
+        assert_eq!(batch.cancelled_events.len(), 1);
+        let trigger = batch.trigger.expect("trigger");
+        assert_eq!(trigger.author_hex, "b".repeat(64));
+        assert!(!trigger.is_dm);
+    }
+
+    #[test]
+    fn cancelled_only_fallback_keeps_cancelled_trigger() {
+        let channel = Uuid::new_v4();
+        let mut q = EventQueue::new(DedupMode::Queue);
+        q.push(queued(channel, "old", 100, Some(make_trigger("a", true))));
+        let batch = q.flush_next().expect("batch");
+        q.mark_complete(channel);
+        q.requeue_as_cancelled(batch, CancelReason::Interrupt);
+        let batch = q.flush_next().expect("fallback batch");
+        let trigger = batch.trigger.expect("trigger");
+        assert_eq!(trigger.author_hex, "a".repeat(64));
+        assert!(trigger.is_dm);
     }
 }

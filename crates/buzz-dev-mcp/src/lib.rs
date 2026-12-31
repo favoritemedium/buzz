@@ -13,6 +13,7 @@ use rmcp::{
 use std::path::Path;
 use std::sync::Arc;
 
+mod github;
 mod paths;
 mod read_file;
 mod rg;
@@ -49,7 +50,44 @@ impl DevMcp {
         Parameters(p): Parameters<shell::ShellParams>,
         context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
     ) -> Result<CallToolResult, ErrorData> {
-        shell::run(&self.state, p, context.ct).await
+        let turn_meta = self.state.github.extract_turn_meta(&context.meta).ok();
+        shell::run(&self.state, p, turn_meta, context.ct).await
+    }
+
+    #[tool(
+        name = "github_bind_start",
+        description = "Start the per-user GitHub connection for the person who triggered this turn. Returns a one-time bind link and its expiry; only allowed in a direct message (in a channel, tell the user to DM you `bind github`). Never ask for or accept a GitHub token in chat."
+    )]
+    async fn github_bind_start(
+        &self,
+        Parameters(_): Parameters<github::EmptyParams>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(github::tool_bind_start(&self.state.github, &context.meta).await)
+    }
+
+    #[tool(
+        name = "github_bind_status",
+        description = "Show the triggering user's GitHub connection state (login, configured repos/modes, expiry). Optionally pass `repo` (owner/repo) to check live accessibility and push permission. Never returns tokens; never ask for or accept a GitHub token in chat."
+    )]
+    async fn github_bind_status(
+        &self,
+        Parameters(p): Parameters<github::BindStatusParams>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(github::tool_bind_status(&self.state.github, &p, &context.meta).await)
+    }
+
+    #[tool(
+        name = "github_unbind",
+        description = "Disconnect the triggering user's GitHub account from this bot (deletes their stored binding). Never ask for or accept a GitHub token in chat."
+    )]
+    async fn github_unbind(
+        &self,
+        Parameters(_): Parameters<github::EmptyParams>,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<CallToolResult, ErrorData> {
+        Ok(github::tool_unbind(&self.state.github, &context.meta).await)
     }
 
     #[tool(

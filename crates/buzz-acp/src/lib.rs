@@ -7,6 +7,7 @@ mod git;
 mod git_runtime_tests;
 
 mod acp;
+mod broker;
 mod config;
 mod edit_routing;
 mod engram_fetch;
@@ -1161,6 +1162,10 @@ impl NormalListenerIngress {
             edit: edit.clone(),
         };
         let channel_id = buzz_event.channel_id;
+        let trigger = queue::TurnTrigger {
+            author_hex: effective_author.clone(),
+            is_dm: channel_is_dm,
+        };
         let accepted = queue.push(QueuedEvent {
             channel_id,
             scope: session_scope.clone(),
@@ -1168,6 +1173,7 @@ impl NormalListenerIngress {
             received_at,
             prompt_tag,
             edit,
+            trigger: Some(trigger),
         });
         QueuedNormalListenerEvent {
             accepted,
@@ -5540,6 +5546,8 @@ mod try_native_steer_fallback_log_tests {
                 received_at: std::time::Instant::now(),
                 prompt_tag: "mention".into(),
                 edit: None,
+
+                trigger: None,
             }),
             "queued event must be accepted before the steer attempt"
         );
@@ -7239,6 +7247,9 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
                 }
             }
             for (name, value) in &config.persona_env_vars {
+                if name.starts_with("GITHUB_BROKER_") {
+                    continue;
+                }
                 if git::is_managed_env(name) {
                     env.retain(|entry| entry.name != *name);
                     env.push(EnvVar {
@@ -7246,6 +7257,30 @@ fn build_mcp_servers(config: &Config) -> Vec<McpServer> {
                         value: value.clone(),
                     });
                 }
+            }
+            // GitHub Broker client credentials go only to the MCP child spec
+            // (buzz-agent clears its env before spawning MCP servers), never
+            // into the agent process environment.
+            if let Some(broker) = &config.github_broker {
+                for name in [
+                    "GITHUB_BROKER_URL",
+                    "GITHUB_BROKER_BOT_ID",
+                    "GITHUB_BROKER_HMAC_SECRET",
+                ] {
+                    env.retain(|entry| entry.name != name);
+                }
+                env.push(EnvVar {
+                    name: "GITHUB_BROKER_URL".into(),
+                    value: broker.base_url(),
+                });
+                env.push(EnvVar {
+                    name: "GITHUB_BROKER_BOT_ID".into(),
+                    value: broker.bot_id.clone(),
+                });
+                env.push(EnvVar {
+                    name: "GITHUB_BROKER_HMAC_SECRET".into(),
+                    value: broker.hmac_secret_base64(),
+                });
             }
             env
         },
@@ -7852,6 +7887,8 @@ mod owner_control_command_tests {
             event: make_event(KIND_STREAM_MESSAGE, "held", None),
             received_at: oldest,
             prompt_tag: "test".into(),
+
+            trigger: None,
         });
         for i in 0..500 {
             queue.push(queue::QueuedEvent {
@@ -7861,6 +7898,8 @@ mod owner_control_command_tests {
                 event: make_event(KIND_STREAM_MESSAGE, &format!("new-{i}"), None),
                 received_at: std::time::Instant::now(),
                 prompt_tag: "test".into(),
+
+                trigger: None,
             });
         }
 
@@ -10768,6 +10807,8 @@ mod build_mcp_servers_tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+
+            github_broker: None,
         }
     }
 
@@ -12010,6 +12051,8 @@ mod error_outcome_emission_tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+
+            github_broker: None,
         }
     }
 
@@ -12628,6 +12671,8 @@ mod error_outcome_emission_tests {
             event,
             received_at: std::time::Instant::now(),
             prompt_tag: "t".into(),
+
+            trigger: None,
         });
         let batch = queue.flush_next().expect("flush thread batch");
         assert!(queue.is_scope_in_flight(&scope));
@@ -12828,6 +12873,8 @@ mod error_outcome_emission_tests {
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
+
+                trigger: None,
             }
         };
 
@@ -12939,6 +12986,8 @@ mod error_outcome_emission_tests {
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
+
+                trigger: None,
             }
         };
 
@@ -13064,6 +13113,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let result = PromptResult {
             agent,
@@ -13162,6 +13213,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let result = PromptResult {
             agent,
@@ -13243,6 +13296,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: Some(CancelReason::Steer),
+
+            trigger: None,
         };
 
         let agent = dummy_agent(0).await;
@@ -13273,6 +13328,8 @@ mod error_outcome_emission_tests {
             event: new_event.clone(),
             received_at: std::time::Instant::now(),
             prompt_tag: "test".into(),
+
+            trigger: None,
         });
         let config = test_config();
         let mut heartbeat_in_flight = false;
@@ -13518,6 +13575,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let mut agent = dummy_agent(0).await;
@@ -13674,6 +13733,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let auth_error = acp::AcpError::AgentError {
@@ -13781,6 +13842,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let raw_error = r#"llm model not found: (gpt-6-astra) 404 Not Found: {"error_code":"NOT_FOUND","message":"'gpt-6-astra' does not exist."}"#;
@@ -14061,6 +14124,8 @@ mod error_outcome_emission_tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let agent = dummy_agent(0).await;

@@ -947,6 +947,10 @@ pub struct PromptContext {
     /// the desktop keys per (agent, relay) pair, e.g. `session_config_captured`,
     /// mirroring the `managed_agent_runtime_lifecycle` frames.
     pub relay_url: String,
+    /// Optional GitHub broker client (static per-process config). Per-turn
+    /// identity is built in `run_prompt_task` from `FlushBatch.trigger`, never
+    /// stored here (this context is shared across all turns).
+    pub github_broker: Option<std::sync::Arc<crate::broker::BrokerConfig>>,
 }
 
 impl AgentPool {
@@ -2098,7 +2102,10 @@ fn mcp_servers_with_sender_identity(
 /// relies on. Sessions in those modes get no identity at all: the feature is
 /// unavailable rather than unenforced.
 fn permission_gate_active(mode: PermissionMode) -> bool {
-    !matches!(mode, PermissionMode::Auto | PermissionMode::BypassPermissions)
+    !matches!(
+        mode,
+        PermissionMode::Auto | PermissionMode::BypassPermissions
+    )
 }
 
 /// Sender identity for a session about to be created, or `None` when nothing
@@ -2791,6 +2798,36 @@ pub async fn run_prompt_task(
         prompt_routing.record_dm(prompt_is_dm);
     }
 
+    // GitHub broker turn identity (M1). Built only for real channel turns that
+    // carry an admission trigger; heartbeats, setup prompts and synthetic
+    // batches get None (tools fail closed). `is_dm` requires both the
+    // admission-time classification (fail-closed true when unresolved) and the
+    // resolved channel type, so unresolved metadata can never authorize a
+    // DM-only bind.
+    let turn_meta: Option<crate::broker::TurnMeta> = match (
+        batch.as_ref(),
+        ctx.github_broker.as_ref(),
+    ) {
+        (Some(b), Some(broker)) => b.trigger.as_ref().and_then(|trigger| {
+            let meta = crate::broker::TurnMeta::from_trigger(
+                &turn_id,
+                trigger,
+                b.channel_id,
+                trigger.is_dm && prompt_is_dm,
+                &broker.bot_id,
+            );
+            if meta.is_none() {
+                tracing::warn!(
+                    target: "pool::broker",
+                    turn_id = %turn_id,
+                    "invalid trigger author; omitting _meta.buzz and skipping broker registration"
+                );
+            }
+            meta
+        }),
+        _ => None,
+    };
+
     //
     // Core memory is delivered inside the system prompt the harness already
     // builds (system role for protocol >= 2, the `<agent-instructions>` user-message
@@ -3425,6 +3462,29 @@ pub async fn run_prompt_task(
             .collect(),
         None => prompt_sections.iter().map(String::as_str).collect(),
     };
+    let prompt_meta_json: Option<serde_json::Value> = turn_meta
+        .as_ref()
+        .map(|meta| serde_json::json!({ "buzz": meta }));
+    // Best-effort turn registration right before the main prompt (after session
+    // setup/initial_message). Failures are logged and never block the prompt;
+    // the broker-side M2 tools will fail closed (`turn_unknown`).
+    if let (Some(broker), Some(meta)) = (ctx.github_broker.as_ref(), turn_meta.as_ref()) {
+        let ttl = ctx
+            .max_turn_duration
+            .as_secs()
+            .saturating_add(crate::broker::TURN_TTL_SLACK_SECS)
+            .max(1);
+        if let Err(err) = broker.register_turn(meta, ttl).await {
+            tracing::warn!(
+                target: "pool::broker",
+                turn_id = %turn_id,
+                bot_id = %broker.bot_id,
+                author = %meta.author,
+                error = %err,
+                "turn registration failed (best-effort); GitHub tools will fail closed"
+            );
+        }
+    }
     let prompt_bytes: usize = prompt_blocks.iter().map(|block| block.len()).sum();
     let has_standing_context = match &source {
         PromptSource::Channel(_) => !standing.sections().is_empty(),
@@ -3469,9 +3529,10 @@ pub async fn run_prompt_task(
             // Heartbeat / non-cancellable path.
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                result = agent.acp.session_prompt_blocks_with_meta(
                     &session_id,
                     &prompt_blocks,
+                    prompt_meta_json.as_ref(),
                     ctx.idle_timeout,
                     ctx.max_turn_duration,
                 ) => result,
@@ -3480,9 +3541,10 @@ pub async fn run_prompt_task(
         Some(rx) => {
             tokio::select! {
                 biased;
-                result = agent.acp.session_prompt_blocks_with_idle_timeout(
+                result = agent.acp.session_prompt_blocks_with_meta(
                     &session_id,
                     &prompt_blocks,
+                    prompt_meta_json.as_ref(),
                     ctx.idle_timeout,
                     ctx.max_turn_duration,
                 ) => result,
@@ -7331,6 +7393,8 @@ pub(crate) mod tests {
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let context = ConversationContext::Thread {
             messages: vec![ContextMessage {
@@ -7454,6 +7518,8 @@ pub(crate) mod tests {
                 events: vec![],
                 cancelled_events: vec![],
                 cancel_reason: None,
+
+                trigger: None,
             };
             let mut ctx = make_prompt_context_no_owner();
             ctx.turn_liveness_interval = Duration::from_millis(10);
@@ -7704,6 +7770,8 @@ done"#
                 }],
                 cancelled_events: vec![],
                 cancel_reason: None,
+
+                trigger: None,
             };
             run_prompt_task(
                 agent,
@@ -7905,6 +7973,8 @@ done"#
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let follow_up_batch = FlushBatch {
             channel_id,
@@ -7917,6 +7987,8 @@ done"#
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let (result_tx, mut result_rx) = mpsc::unbounded_channel();
         run_prompt_task(
@@ -8015,6 +8087,8 @@ done"#
                 received_at: std::time::Instant::now(),
             }],
             cancel_reason: Some(crate::queue::CancelReason::Steer),
+
+            trigger: None,
         };
         let next_batch = FlushBatch {
             channel_id,
@@ -8027,6 +8101,8 @@ done"#
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // Return both merged events as DM history. They must be excluded from
@@ -8185,6 +8261,8 @@ done"#
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         // The local REST bridge returns the already-delivered steer as DM
@@ -8469,6 +8547,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let wire = crate::queue::format_prompt(
@@ -8523,6 +8603,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
         let channel_info = PromptChannelInfo {
             name: "test-dm".into(),
@@ -8764,6 +8846,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         }
     }
 
@@ -9530,6 +9614,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         }
     }
 
@@ -10823,6 +10909,8 @@ printf '%s\n' '{{"jsonrpc":"2.0","id":0,"result":{{"stopReason":"end_turn"}}}}'"
             memory_enabled: false,
             harness_name: "goose".to_string(),
             relay_url: "ws://127.0.0.1:3000".to_string(),
+
+            github_broker: None,
         }
     }
 
@@ -11470,6 +11558,8 @@ done"#
             }],
             cancelled_events: vec![],
             cancel_reason: None,
+
+            trigger: None,
         };
 
         let mut ctx = make_prompt_context_no_owner();

@@ -175,6 +175,10 @@ pub struct RunCtx<'a> {
     /// per-`session/prompt` random token so that IDs from one prompt invocation
     /// never collide with those from another even within the same session.
     pub run_id: String,
+    /// Harness-supplied `_meta.buzz` for this turn, forwarded verbatim as
+    /// `_meta.buzz` on every MCP tool call (including hooks). `None` for
+    /// heartbeat/setup/legacy turns; tools then fail closed.
+    pub turn_meta: Option<&'a serde_json::Value>,
     /// Cache-summed input tokens reported by the provider on this session's
     /// most recent request (persists across `session/prompt` calls), or `None`
     /// before the first response and immediately after a handoff resets the
@@ -744,6 +748,7 @@ impl RunCtx<'_> {
                         .call_hooks(
                             "_Stop",
                             &json!({}),
+                            self.turn_meta,
                             self.cfg.hook_timeout,
                             &self.cfg.hook_servers,
                         )
@@ -926,6 +931,7 @@ impl RunCtx<'_> {
                 total: MAX_TOOL_RESULT_BYTES,
                 text: self.cfg.max_tool_result_text_bytes,
             };
+            let turn_meta = self.turn_meta.cloned();
             let mut cancel = self.cancel.clone();
             let sem = Arc::clone(&sem);
             let permissions = Arc::clone(self.permissions);
@@ -972,7 +978,9 @@ impl RunCtx<'_> {
                     return (i, InvokeOutcome::Failed("cancelled".into()));
                 }
                 emit_in_progress(&wire, &session_id, &call).await;
-                let outcome = invoke_tool_inner(&mcp, &call, timeout, budget, cancel).await;
+                let outcome =
+                    invoke_tool_inner(&mcp, &call, timeout, budget, cancel, turn_meta.as_ref())
+                        .await;
                 match &outcome {
                     InvokeOutcome::Done(result) => {
                         emit_completed(&wire, &session_id, &call, result).await;
@@ -1076,6 +1084,7 @@ async fn invoke_tool_inner(
     tool_timeout: std::time::Duration,
     budget: ResultBudget,
     mut cancel: watch::Receiver<bool>,
+    turn_meta: Option<&serde_json::Value>,
 ) -> InvokeOutcome {
     if *cancel.borrow() {
         return InvokeOutcome::Failed("cancelled".into());
@@ -1088,6 +1097,7 @@ async fn invoke_tool_inner(
             &call.arguments,
             budget,
             &mut cancel,
+            turn_meta,
         ),
     )
     .await

@@ -272,6 +272,18 @@ pub struct CliArgs {
     #[arg(long, env = "BUZZ_ACP_MCP_COMMAND", default_value = "")]
     pub mcp_command: String,
 
+    /// GitHub broker internal URL (e.g. http://github-broker:8080).
+    #[arg(long, env = "GITHUB_BROKER_URL")]
+    pub github_broker_url: Option<String>,
+
+    /// Bot id in the GitHub broker registry (e.g. designer).
+    #[arg(long, env = "GITHUB_BROKER_BOT_ID")]
+    pub github_broker_bot_id: Option<String>,
+
+    /// Base64 32-byte HMAC secret shared with the GitHub broker.
+    #[arg(long, env = "GITHUB_BROKER_HMAC_SECRET", hide_env_values = true)]
+    pub github_broker_hmac_secret: Option<String>,
+
     /// Idle timeout: max seconds of silence before killing a turn.
     /// Resets on any agent stdout activity.
     #[arg(long, env = "BUZZ_ACP_IDLE_TIMEOUT")]
@@ -674,6 +686,9 @@ pub struct Config {
     /// `from_cli()`. `None` when using the compiled-in default or when
     /// `--no-base-prompt` is set.
     pub base_prompt_content: Option<String>,
+    /// Optional GitHub broker client config (`GITHUB_BROKER_*`). `None` when
+    /// unset (feature off: no turn registration, no `_meta.buzz`).
+    pub github_broker: Option<crate::broker::BrokerConfig>,
 }
 
 /// Maximum length, in characters, of a session title sent to the adapter.
@@ -1047,6 +1062,20 @@ impl Config {
             .replace_range(.., &"0".repeat(args.private_key.len()));
         args.private_key.clear();
 
+        // Parse GITHUB_BROKER_* early so a partial/invalid set fails closed at
+        // startup. Zeroize the raw secret copy immediately afterwards.
+        let mut broker_secret = args.github_broker_hmac_secret.take();
+        let github_broker = crate::broker::BrokerConfig::from_parts(
+            args.github_broker_url.as_deref(),
+            args.github_broker_bot_id.as_deref(),
+            broker_secret.as_deref(),
+        )
+        .map_err(ConfigError::ConfigFile)?;
+        if let Some(secret) = broker_secret.as_mut() {
+            secret.replace_range(.., &"0".repeat(secret.len()));
+            secret.clear();
+        }
+
         let system_prompt = if let Some(text) = args.system_prompt {
             Some(text)
         } else if let Some(ref path) = args.system_prompt_file {
@@ -1334,6 +1363,7 @@ impl Config {
             agent_owner: args.agent_owner.map(|s| s.trim().to_ascii_lowercase()),
             no_base_prompt: args.no_base_prompt,
             base_prompt_content,
+            github_broker,
         };
 
         Ok(config)
@@ -1361,8 +1391,16 @@ impl Config {
         } else {
             " refuse=off"
         };
+        let broker_detail = match &self.github_broker {
+            Some(broker) => format!(
+                " github_broker=enabled(bot={},url={})",
+                broker.bot_id,
+                broker.base_url()
+            ),
+            None => " github_broker=disabled".to_owned(),
+        };
         format!(
-            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}{}",
+            "relay={} pubkey={} agent_cmd={} {} mcp_cmd={} idle_timeout={}s max_turn={}s agents={} heartbeat={}s subscribe={:?} dedup={:?} session_policy={} meh={:?} ignore_self={} context_limit={} max_turns_per_session={} presence={} typing={} memory={} model={} permission_mode={} {}{}{}{}",
             self.relay_url,
             self.keys.public_key().to_hex(),
             self.agent_command,
@@ -1387,6 +1425,7 @@ impl Config {
             respond_to_detail,
             allowed_respond_to_detail,
             refuse_detail,
+            broker_detail,
         )
     }
 }
@@ -1721,6 +1760,7 @@ mod tests {
             agent_owner: None,
             no_base_prompt: false,
             base_prompt_content: None,
+            github_broker: None,
         }
     }
 

@@ -36,6 +36,10 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 # adding it here is essentially free), base64 encoding, and decode/resize.
 reqwest = { workspace = true }
 base64 = "0.22"
+# GitHub broker client: HMAC-SHA256 request signing (workspace-pinned crates).
+hmac = { workspace = true }
+sha2 = { workspace = true }
+hex = { workspace = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 buzz-core = { workspace = true, features = ["http-client"] }
 
